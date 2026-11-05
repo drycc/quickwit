@@ -4,9 +4,9 @@ FROM registry.drycc.cc/drycc/base:${CODENAME}
 ARG DRYCC_UID=1001 \
   DRYCC_GID=1001 \
   DRYCC_HOME_DIR=/data \
-  JQ_VERSION="1.7.1" \
-  RCLONE_VERSION="1.71.1" \
-  QUICKWIT_VERSION="0.8.2"
+  JQ_VERSION="1.8.2" \
+  RCLONE_VERSION="1.75.2" \
+  QUICKWIT_VERSION="0.9.3"
 
 ADD rootfs /
 
