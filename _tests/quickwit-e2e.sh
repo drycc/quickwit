@@ -136,17 +136,8 @@ scenario_template() {
   port_forward_indexer
   local body
   body=$(qw_template_get) || fail "GET /api/v1/templates/logs failed"
-  printf '%s' "$body" | python3 -c '
-import json, sys
-template = json.load(sys.stdin)
-if template.get("template_id") != "logs":
-    sys.exit("template_id is %r, expected logs" % template.get("template_id"))
-if template.get("index_id_patterns") != ["logs-*"]:
-    sys.exit("index_id_patterns is %r, expected [logs-*]" % template.get("index_id_patterns"))
-retention = template.get("retention") or {}
-if retention.get("period") != "30 days":
-    sys.exit("retention period is %r, expected 30 days" % retention.get("period"))
-' || fail "the stored logs template does not match the chart's rendered values"
+  assert_template_shape "$body" \
+    || fail "the stored logs template does not match the chart's rendered values"
 }
 
 # scenario_ingest_search: the production log path end to end — an NDJSON
@@ -305,6 +296,47 @@ scenario_retention() {
   log "assert the logs template retention is untouched"
   [ "$(template_retention_period)" = "30 days" ] \
     || fail "the logs template retention changed"
+}
+
+# scenario_upgrade_idempotency: re-run helm upgrade with the same values and
+# the kept image tag — the hook Job takes its update branch (template exists
+# → 200 → PUT) — and nothing may move: the release stays deployed, all five
+# workloads roll out, the template still matches the chart's rendered
+# values, and the ingested batch still searches in full. Self-contained via
+# ensure_base_install; an E2E_ONLY run ingests its own batch first.
+scenario_upgrade_idempotency() {
+  ensure_base_install
+
+  if [ ! -s "$INGESTED_DOCS_FILE" ]; then
+    port_forward_indexer
+    port_forward_searcher
+    write_ingest_docs "$INGESTED_DOCS_FILE"
+    log "ingest $E2E_DOC_COUNT docs into $E2E_TEST_INDEX (commit=force)"
+    qw_ingest "$E2E_TEST_INDEX" "$INGESTED_DOCS_FILE" \
+      || fail "ingest into $E2E_TEST_INDEX failed"
+  fi
+
+  log "helm upgrade with the same values (imageTag kept)"
+  upgrade_chart "$REPO_ROOT/_tests/values.yaml"
+  wait_workloads_ready
+
+  log "assert the release is deployed"
+  release_deployed || fail "the quickwit release is not STATUS: deployed"
+
+  log "assert the template survived the upgrade (hook Job update branch)"
+  port_forward_indexer
+  local body
+  body=$(qw_template_get) || fail "GET /api/v1/templates/logs failed after the upgrade"
+  assert_template_shape "$body" \
+    || fail "the logs template changed across the upgrade"
+
+  log "assert the ingested batch still searches in full"
+  port_forward_searcher
+  local hits
+  hits=$(qw_search "$E2E_TEST_INDEX" "kubernetes.pod_name:$E2E_MARKER_POD") \
+    || fail "search on $E2E_TEST_INDEX failed after the upgrade"
+  assert_hits_match "$hits" "$INGESTED_DOCS_FILE" "$E2E_MARKER_POD" \
+    || fail "the hit set changed across the upgrade"
 }
 
 selected_scenarios() {

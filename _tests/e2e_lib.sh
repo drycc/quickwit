@@ -669,6 +669,43 @@ sys.stdout.write((template.get("retention") or {}).get("period") or "")
 '
 }
 
+# assert_template_shape <body>: the chart-rendered `logs` template asserted
+# as exact JSON — template_id, the index id patterns fluent-bit relies on,
+# and the retention period from logIndexRetention (chart default "30 days";
+# _tests/values.yaml does not override it). Shared by the template scenario
+# and the upgrade-idempotency scenario.
+assert_template_shape() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+template = json.load(sys.stdin)
+if template.get("template_id") != "logs":
+    sys.exit("template_id is %r, expected logs" % template.get("template_id"))
+if template.get("index_id_patterns") != ["logs-*"]:
+    sys.exit("index_id_patterns is %r, expected [logs-*]" % template.get("index_id_patterns"))
+retention = template.get("retention") or {}
+if retention.get("period") != "30 days":
+    sys.exit("retention period is %r, expected 30 days" % retention.get("period"))
+'
+}
+
+# release_deployed: the helm release must answer with a deployed status
+# after the upgrade (the hook Job is hook-deleted on success, so the
+# release status is the upgrade evidence alongside the template content).
+# On a mismatch the actual status block is printed (no credentials in it)
+# so the failure is diagnosable without a rerun.
+release_deployed() {
+  local status_output
+  if ! status_output=$(helm status quickwit -n "$QUICKWIT_NAMESPACE"); then
+    printf 'helm status failed:\n%s\n' "$status_output" >&2
+    return 1
+  fi
+  if printf '%s' "$status_output" | grep -qi 'status: deployed'; then
+    return 0
+  fi
+  printf 'helm status did not report deployed:\n%s\n' "$status_output" >&2
+  return 1
+}
+
 # ------------------------------------------- fluent-bit / grafana contracts
 
 # FLUENTBIT_DOCS_FILE / GRAFANA_DOCS_FILE: per-scenario document batches

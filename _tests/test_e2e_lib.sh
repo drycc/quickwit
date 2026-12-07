@@ -91,7 +91,9 @@ printf 'helm %s\n' "\$*" >> "$HELM_LOG"
 case "\$1" in
   version)
     [ "\$2" = "--short" ] && printf '%s\n' "\${FAKE_HELM_VERSION:-v3.22.1+g0646808}" ;;
-  status) exit "\${FAKE_HELM_STATUS:-0}" ;;
+  status)
+    printf '%s\n' "\${FAKE_HELM_STATUS_OUTPUT:-STATUS: deployed}"
+    exit "\${FAKE_HELM_STATUS:-0}" ;;
 esac
 exit 0
 EOF
@@ -1719,6 +1721,55 @@ check "fluent-bit scenario wires the gzip write contract" \
   fluent_bit_scenario_wires_the_write_contract
 check "grafana scenario wires the msearch read contract" \
   grafana_scenario_wires_the_read_contract
+
+# ------------------------------------------ upgrade-idempotency (Task 8)
+
+release_deployed_accepts_deployed_rejects_failed() {
+  (
+    export FAKE_HELM_STATUS=0
+    export FAKE_HELM_STATUS_OUTPUT='STATUS: deployed'
+    release_deployed
+  ) || return 1
+  if (
+    export FAKE_HELM_STATUS=0
+    export FAKE_HELM_STATUS_OUTPUT='STATUS: failed'
+    release_deployed
+  ); then
+    return 1
+  fi
+}
+
+assert_template_shape_accepts_the_chart_template() {
+  assert_template_shape '{"version":"0.9","template_id":"logs","index_id_patterns":["logs-*"],"retention":{"period":"30 days","schedule":"daily"}}'
+}
+
+assert_template_shape_rejects_a_changed_retention() {
+  local out status
+  out=$(assert_template_shape '{"template_id":"logs","index_id_patterns":["logs-*"],"retention":{"period":"7 days"}}' 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'retention period' || return 1
+}
+
+upgrade_idempotency_scenario_wires_the_contract() {
+  grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
+  # Intentional literal: the grep matches the scenario's source text.
+  # shellcheck disable=SC2016
+  grep -q 'upgrade_chart "$REPO_ROOT/_tests/values.yaml"' "$ORCHESTRATOR" || return 1
+  grep -q 'wait_workloads_ready' "$ORCHESTRATOR" || return 1
+  grep -q 'release_deployed' "$ORCHESTRATOR" || return 1
+  grep -q 'assert_template_shape' "$ORCHESTRATOR" || return 1
+  grep -q 'assert_hits_match' "$ORCHESTRATOR" || return 1
+}
+
+check "release_deployed accepts deployed and rejects failed" \
+  release_deployed_accepts_deployed_rejects_failed
+check "assert_template_shape accepts the chart template" \
+  assert_template_shape_accepts_the_chart_template
+check "assert_template_shape rejects a changed retention" \
+  assert_template_shape_rejects_a_changed_retention
+check "upgrade-idempotency scenario wires the contract" \
+  upgrade_idempotency_scenario_wires_the_contract
 
 # --------------------------------------------------------------------- summary
 
