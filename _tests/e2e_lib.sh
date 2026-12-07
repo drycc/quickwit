@@ -17,6 +17,21 @@ mkdir -p "$E2E_TMP/bin"
 # (Registry/Storage fixed-NAMESPACE convention).
 QUICKWIT_NAMESPACE=drycc-quickwit
 
+# Fixture images preloaded into the run's kind cluster so no pod ever depends
+# on in-cluster registry egress.
+#
+# POSTGRES_IMAGE pins the upstream manifest-list digest (the index digest, so
+# linux/amd64 and linux/arm64 both resolve; verified against the upstream
+# index for the postgres:18 tag — the PG major the Database component ships).
+# The Deployment references the tag only: podman save rewrites the manifest,
+# so a digest-pinned reference can never resolve from a preloaded archive.
+# kind_load_image pulls the digest-pinned reference (content verification)
+# and re-tags before saving.
+POSTGRES_IMAGE=${POSTGRES_IMAGE:-docker.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}
+# Loaded by build_and_load in a later task (the chart's netcat init image).
+# shellcheck disable=SC2034  # consumed by build_and_load
+PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest
+
 log() { printf '\033[32m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN: %s\033[0m\n' "$*" >&2; }
 fail() {
@@ -129,6 +144,100 @@ EOF
   kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
+}
+
+# ------------------------------------------------------- install helpers
+
+# kind_load_retry <archive>: kind load image-archive with bounded retries
+# (Registry/Controller harness convention).
+kind_load_retry() {
+  local archive=$1
+  local attempt
+  for attempt in 1 2 3; do
+    if kind load image-archive "$archive" --name "$CLUSTER"; then
+      return 0
+    fi
+    warn "kind load failed, retry $attempt/3"
+    sleep 3
+  done
+  return 1
+}
+
+# kind_load_image <image>: pull on the host if absent, then load into this
+# run's kind cluster so pods never depend on in-cluster registry egress.
+# `kind load docker-image` shells out to the docker CLI for the host-side
+# inspect/save even under the podman provider, so save a docker-archive
+# with podman and load that instead. A digest-pinned reference is always
+# pulled (verifying the pinned content) and re-tagged so the saved archive
+# carries the tag the manifests reference (Registry/Database E2E precedent).
+kind_load_image() {
+  local image=$1
+  local tagged=${image%%@*}
+  log "preload image $image into kind cluster $CLUSTER"
+  case "$image" in
+    *@*)
+      podman pull "$image" \
+        || fail "could not pull the digest-pinned image $image"
+      podman tag "$image" "$tagged" \
+        || fail "could not re-tag $image as $tagged"
+      ;;
+    *)
+      podman image exists "$image" || podman pull "$image" \
+        || fail "could not pull the test image $image"
+      ;;
+  esac
+  local archive
+  archive="$E2E_TMP/$(printf '%s' "$tagged" | tr '/:@' '___').tar"
+  podman save --format docker-archive -o "$archive" "$tagged" > /dev/null \
+    || fail "podman save failed for $tagged"
+  kind_load_retry "$archive" || fail "kind load image-archive failed for $tagged"
+  rm -f "$archive"
+}
+
+# assert_preloaded_images <repository:tag>...: every reference must exist
+# in the owned control-plane node's containerd image store, so no pod ever
+# needs in-cluster registry egress. Only names are printed, never content.
+assert_preloaded_images() {
+  local node="$CLUSTER-control-plane"
+  local listing ref repo tag
+  listing=$(podman exec "$node" crictl images) \
+    || fail "crictl images failed in $node"
+  for ref in "$@"; do
+    repo=${ref%:*}
+    tag=${ref##*:}
+    if ! printf '%s\n' "$listing" | awk -v r="$repo" -v t="$tag" \
+      '$1 == r && $2 == t { found = 1 } END { exit !found }'; then
+      fail "preloaded image missing from $node: $ref"
+    fi
+    log "preloaded image present in $node: $repo:$tag"
+  done
+}
+
+# install_database_fixture: the PostgreSQL backend the chart's default
+# on-cluster database mode expects. The chart helper hardcodes
+# postgres://...@drycc-database:5432/quickwit and reads the database-creds
+# Secret (user/password), so the fixture Service and Secret names are fixed
+# by the chart, not by this harness. The `quickwit` database is created at
+# first boot by POSTGRES_DB; the metastore migrations run against it later
+# and the install scenario asserts that.
+install_database_fixture() {
+  log "install PostgreSQL fixture into $QUICKWIT_NAMESPACE"
+  kind_load_image "$POSTGRES_IMAGE"
+  # The fixture runs before the chart install, so it owns namespace
+  # creation; helm --create-namespace later is a no-op on the same name.
+  kubectl create namespace "$QUICKWIT_NAMESPACE" --dry-run=client -o yaml \
+    | kubectl apply -f -
+  kubectl apply -f "$REPO_ROOT/_tests/postgres.yaml"
+  kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-database --timeout=300s
+  wait_database_ready
+}
+
+# wait_database_ready: bounded wait for the fixture's pg_isready.
+wait_database_ready() {
+  log "wait for the PostgreSQL fixture to accept connections"
+  wait_for 120 kubectl -n "$QUICKWIT_NAMESPACE" exec deploy/drycc-database -- \
+    pg_isready -U e2e-quickwit -d quickwit \
+    || fail "postgres fixture never became ready (pg_isready)"
 }
 
 # prepare_environment: cluster preflight only. The fixtures and chart install

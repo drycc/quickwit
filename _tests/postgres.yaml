@@ -1,0 +1,100 @@
+# PostgreSQL fixture for the quickwit E2E suite, in the fixed drycc-quickwit
+# namespace. It stands in for the Database component's PostgreSQL backend and
+# wires exactly what the chart's default on-cluster database mode reads:
+# Service/drycc-database:5432 (the chart helper hardcodes
+# postgres://...@drycc-database:5432/quickwit) and Secret/database-creds with
+# user/password. POSTGRES_DB=quickwit creates the metastore database at first
+# boot, and the container reads its login from the same Secret keys the chart
+# reads, so served credentials can never drift from chart consumption.
+#
+# Image pinned by digest in the harness (POSTGRES_IMAGE in e2e_lib.sh):
+#   docker.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+# (the manifest-list digest, so linux/amd64 and linux/arm64 both resolve).
+# The Deployment references the tag only because podman save rewrites the
+# manifest; install_database_fixture pulls the digest-pinned reference and
+# re-tags before loading.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: database-creds
+  namespace: drycc-quickwit
+type: Opaque
+stringData:
+  user: e2e-quickwit
+  password: e2e-database-password-0123456789
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drycc-database
+  namespace: drycc-quickwit
+  labels:
+    app: drycc-database
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: drycc-database
+  template:
+    metadata:
+      labels:
+        app: drycc-database
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: postgres
+        image: docker.io/library/postgres:18
+        imagePullPolicy: IfNotPresent
+        args:
+        - postgres
+        - -c
+        - max_connections=100
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: POSTGRES_DB
+          value: quickwit
+        - name: POSTGRES_USER
+          valueFrom:
+            secretKeyRef:
+              name: database-creds
+              key: user
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: database-creds
+              key: password
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pg
+        readinessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - e2e-quickwit
+            - -d
+            - quickwit
+          periodSeconds: 2
+          timeoutSeconds: 2
+          failureThreshold: 30
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql/data
+      volumes:
+      # Disposable per-run storage; nothing survives the cluster.
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: drycc-database
+  namespace: drycc-quickwit
+spec:
+  selector:
+    app: drycc-database
+  ports:
+  - port: 5432
+    targetPort: 5432
+    name: postgres

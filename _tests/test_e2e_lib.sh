@@ -72,6 +72,7 @@ printf 'kind %s\n' "\$*" >> "$KIND_LOG"
 case "\$1" in
   version) printf '%s\n' "\${FAKE_KIND_VERSION:-kind v0.33.0 go1.26.7 linux/amd64}" ;;
   get) printf '%s\n' "\${FAKE_KIND_CLUSTERS:-}" ;;
+  load) [ "\${FAKE_KIND_LOAD_FAIL:-0}" = "1" ] && exit 1 ;;
 esac
 exit 0
 EOF
@@ -618,6 +619,204 @@ check "orchestrator --only with an unknown scenario exits 2 with usage" \
 check "orchestrator rejects a bogus PROFILE with exit 2" \
   orchestrator_bogus_profile_exits_2
 check "orchestrator --help prints usage and exits 0" orchestrator_help_exits_0
+
+# ---------------------------------------------------- image preload (Task 2)
+
+# REPO_ROOT is normally set by the orchestrator; the fixture tests source the
+# library directly and pin it to this repo.
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+export REPO_ROOT
+
+# Extend the fake podman with the invocations the preload helpers use: pull,
+# tag, save (creating the archive), image exists, and exec crictl images.
+cat > "$FAKE_BIN/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$PODMAN_LOG"
+case "\$1" in
+  info)
+    case "\$3" in
+      *Security.Rootless*) printf '%s\n' "\${FAKE_PODMAN_ROOTLESS:-false}" ;;
+      *CgroupsVersion*|*CgroupVersion*) printf '%s\n' "\${FAKE_PODMAN_CGROUPS:-v2}" ;;
+      *) exit 1 ;;
+    esac ;;
+  --version) printf 'podman version 5.8.1\n' ;;
+  pull) [ "\${FAKE_PODMAN_PULL_FAIL:-0}" = "1" ] && exit 1 ;;
+  image) [ "\${FAKE_PODMAN_HAS_IMAGE:-1}" = "1" ] || exit 1 ;;
+  tag) ;;
+  save)
+    prev=""
+    for a in "\$@"; do
+      if [ "\$prev" = "-o" ]; then printf 'archive' > "\$a"; fi
+      prev="\$a"
+    done ;;
+  exec) [ "\$3" = "crictl" ] && printf 'IMAGE  TAG  SIZE\ndocker.io/library/postgres  18  10MB\nregistry.drycc.cc/drycc/quickwit  e2e-test  20MB\n' ;;
+esac
+exit 0
+EOF
+
+kind_load_retry_gives_up_after_three_attempts() {
+  : > "$KIND_LOG"
+  if (
+    export CLUSTER=drycc-quickwit-e2e-load
+    export FAKE_KIND_LOAD_FAIL=1
+    kind_load_retry "$E2E_TMP/nope.tar"
+  ); then
+    return 1
+  fi
+  [ "$(grep -c 'load image-archive' "$KIND_LOG")" -eq 3 ] || return 1
+}
+
+kind_load_retry_succeeds_first_try() {
+  : > "$KIND_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-load
+    printf 'archive' > "$E2E_TMP/ok.tar"
+    kind_load_retry "$E2E_TMP/ok.tar"
+  ) || return 1
+  [ "$(grep -c 'load image-archive' "$KIND_LOG")" -eq 1 ] || return 1
+}
+
+kind_load_image_digest_pull_retags_and_loads() {
+  : > "$KIND_LOG"
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-load
+    kind_load_image "$POSTGRES_IMAGE"
+  ) || return 1
+  local tagged=${POSTGRES_IMAGE%%@*}
+  # A digest-pinned reference is always pulled (content verification) and
+  # re-tagged so the archive carries the tag the manifests reference.
+  grep -q "^podman pull $POSTGRES_IMAGE\$" "$PODMAN_LOG" || return 1
+  grep -q "^podman tag $POSTGRES_IMAGE $tagged\$" "$PODMAN_LOG" || return 1
+  grep -q "^podman save --format docker-archive -o .*$tagged" "$PODMAN_LOG" || return 1
+  grep -q "^kind load image-archive .* --name drycc-quickwit-e2e-load\$" "$KIND_LOG" || return 1
+}
+
+kind_load_image_tag_only_exists_or_pull() {
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-load
+    export FAKE_PODMAN_HAS_IMAGE=1
+    kind_load_image "registry.drycc.cc/drycc/python-dev:latest"
+  ) || return 1
+  # The image exists locally: no pull, straight to save + load.
+  if grep -q '^podman pull ' "$PODMAN_LOG"; then
+    return 1
+  fi
+  grep -q '^podman image exists registry.drycc.cc/drycc/python-dev:latest$' "$PODMAN_LOG" || return 1
+}
+
+kind_load_image_tag_only_pulls_when_absent() {
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-load
+    export FAKE_PODMAN_HAS_IMAGE=0
+    kind_load_image "registry.drycc.cc/drycc/python-dev:latest"
+  ) || return 1
+  grep -q '^podman pull registry.drycc.cc/drycc/python-dev:latest$' "$PODMAN_LOG" || return 1
+}
+
+assert_preloaded_images_accepts_present_refs() {
+  (
+    export CLUSTER=drycc-quickwit-e2e-load
+    assert_preloaded_images "docker.io/library/postgres:18"
+  ) || return 1
+}
+
+assert_preloaded_images_fails_on_missing_ref() {
+  local out status
+  out=$(
+    export CLUSTER=drycc-quickwit-e2e-load
+    assert_preloaded_images "registry.drycc.cc/drycc/nope:1" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'nope' || return 1
+}
+
+check "kind_load_retry gives up after three load attempts" \
+  kind_load_retry_gives_up_after_three_attempts
+check "kind_load_retry succeeds on the first attempt" \
+  kind_load_retry_succeeds_first_try
+check "kind_load_image pulls digest refs, re-tags, saves, and loads" \
+  kind_load_image_digest_pull_retags_and_loads
+check "kind_load_image skips the pull for a locally present tag-only ref" \
+  kind_load_image_tag_only_exists_or_pull
+check "kind_load_image pulls an absent tag-only ref" \
+  kind_load_image_tag_only_pulls_when_absent
+check "assert_preloaded_images accepts refs present in crictl" \
+  assert_preloaded_images_accepts_present_refs
+check "assert_preloaded_images fails loudly on a missing ref" \
+  assert_preloaded_images_fails_on_missing_ref
+
+# -------------------------------------------- postgres fixture install (Task 2)
+
+install_database_fixture_wires_the_full_path() {
+  : > "$KUBECTL_LOG"
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-db
+    install_database_fixture
+  ) || return 1
+  # The fixture image is preloaded by digest before any kubectl work.
+  grep -q "^podman pull $POSTGRES_IMAGE\$" "$PODMAN_LOG" || return 1
+  grep -q '^kubectl create namespace drycc-quickwit --dry-run=client' "$KUBECTL_LOG" || return 1
+  grep -q "^kubectl apply -f $REPO_ROOT/_tests/postgres.yaml\$" "$KUBECTL_LOG" || return 1
+  grep -q '^kubectl -n drycc-quickwit rollout status deployment/drycc-database --timeout=300s$' "$KUBECTL_LOG" || return 1
+  # Bounded pg_isready wait against the fixture deployment.
+  grep -q 'exec deploy/drycc-database -- pg_isready' "$KUBECTL_LOG" || return 1
+  # Hygiene: the fixture secret value must never cross a command line.
+  if grep -q 'e2e-database-password-0123456789' "$KUBECTL_LOG"; then
+    return 1
+  fi
+  if grep -q 'e2e-database-password-0123456789' "$PODMAN_LOG"; then
+    return 1
+  fi
+}
+
+postgres_yaml_wires_the_chart_contract() {
+  local yaml="$REPO_ROOT/_tests/postgres.yaml"
+  [ -f "$yaml" ] || return 1
+  # Fixed fixture credentials under the exact keys the chart helper reads.
+  grep -q 'name: database-creds' "$yaml" || return 1
+  grep -q 'user: e2e-quickwit' "$yaml" || return 1
+  grep -q 'password: e2e-database-password-0123456789' "$yaml" || return 1
+  # The container reads the same Secret keys, so served credentials can
+  # never drift from chart consumption.
+  grep -q 'name: POSTGRES_USER' "$yaml" || return 1
+  grep -A4 'name: POSTGRES_USER' "$yaml" | grep -q 'name: database-creds' || return 1
+  grep -A4 'name: POSTGRES_USER' "$yaml" | grep -q 'key: user' || return 1
+  grep -q 'name: POSTGRES_PASSWORD' "$yaml" || return 1
+  grep -A4 'name: POSTGRES_PASSWORD' "$yaml" | grep -q 'key: password' || return 1
+  # The metastore database is created at first boot; the chart URL is
+  # postgres://...@drycc-database:5432/quickwit.
+  grep -q 'name: POSTGRES_DB' "$yaml" || return 1
+  grep -A1 'name: POSTGRES_DB' "$yaml" | grep -q 'value: quickwit' || return 1
+  # Tag-only postgres:18 reference (podman save rewrites digests), pinned in
+  # the harness constant; IfNotPresent because the image is preloaded.
+  grep -q 'image: docker.io/library/postgres:18$' "$yaml" || return 1
+  grep -q 'imagePullPolicy: IfNotPresent' "$yaml" || return 1
+  # Readiness via pg_isready against the fixture database.
+  grep -q 'pg_isready' "$yaml" || return 1
+  # Disposable storage: no PVC, no hostPath.
+  grep -q 'emptyDir: {}' "$yaml" || return 1
+  if grep -q 'persistentVolumeClaim\|hostPath' "$yaml"; then
+    return 1
+  fi
+  # The metastore login is the fixture user only: no superuser grant.
+  if grep -qi 'SUPERUSER' "$yaml"; then
+    return 1
+  fi
+  # Namespace and Service contract.
+  grep -q 'namespace: drycc-quickwit' "$yaml" || return 1
+  grep -q 'name: drycc-database' "$yaml" || return 1
+  grep -q 'port: 5432' "$yaml" || return 1
+}
+
+check "install_database_fixture preloads, applies, waits rollout and pg_isready" \
+  install_database_fixture_wires_the_full_path
+check "postgres.yaml wires the chart's database-creds contract" \
+  postgres_yaml_wires_the_chart_contract
 
 # --------------------------------------------------------------------- summary
 
