@@ -232,8 +232,10 @@ Run: `bash -n _tests/*.sh && shellcheck _tests/*.sh` — expect clean (shellchec
 - Modify: `docs/specs/2026-12-07-quickwit-e2e-design.md` (status + evidence)
 - Modify: `_tests/README.md` (evidence record)
 
-- [ ] **Step 1: Run `PROFILE=core _tests/quickwit-e2e.sh` on a fresh cluster; all 4 scenarios PASS**
-- [ ] **Step 2: Run `PROFILE=extended _tests/quickwit-e2e.sh`; all 6 scenarios PASS**
+**Amendment (2026-12-07, user-directed):** the core profile also covers the two production flows quickwit serves — `fluent-bit` (the chart's quickwit output ships gzip NDJSON into `logs-<namespace>`) and `grafana` (grafana → controller `_elastic/_msearch` proxy with workspace index isolation → quickwit's ES-compatible `POST /api/v1/_elastic/_msearch`). Neither component is imported; the suite simulates quickwit's side of each flow. Tasks 5-6 live runs already verified these contracts before the amendment landed (commit 5f6df68).
+
+- [ ] **Step 1: Run `PROFILE=core _tests/quickwit-e2e.sh` on a fresh cluster; all 6 scenarios PASS**
+- [ ] **Step 2: Run `PROFILE=extended _tests/quickwit-e2e.sh`; all 8 scenarios PASS**
 - [ ] **Step 3: Record evidence: date, commit, runner, tools (kind/helm/podman/kubectl), node image, fixture images, per-scenario durations, the live-recorded ingest/template semantics**
 - [ ] **Step 4: Set the design status to `Implemented` only if both profiles pass; otherwise `Partially implemented` with the gaps**
 - [ ] **Step 5: Commit**
