@@ -1,7 +1,7 @@
 # Quickwit Component E2E Design
 
 **Date:** 2026-12-07
-**Status:** Draft
+**Status:** Implemented
 
 ## 1. Purpose
 
@@ -315,3 +315,65 @@ Delivered in this order, each step verified before the next:
    `install → template → ingest-search → persistence`.
 4. Extended profile: `retention`, then `upgrade-idempotency`.
 5. CI pipeline, publication gating, evidence record, and design status.
+
+## 13. Verification evidence
+
+Full verification of both profiles on fresh disposable clusters:
+
+- **Date:** 2026-12-07
+- **Commit:** `9f9944e` (branch `feat/quickwit-e2e`); core profile also
+  covers the user-directed `fluent-bit`/`grafana` production flows
+  (commit `5f6df68`, plan amendment `2ed97ae`)
+- **Runner:** 16 CPUs, 63502136 kB RAM; rootless podman on cgroup v2
+- **Tools:** kind v0.33.0 (node image `kindest/node:v1.37.0`), podman 5.8.1,
+  kubectl client v1.36.1, helm v4.2.0+g0646806
+- **Fixtures:** RustFS
+  `docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d…` (Registry/Database
+  precedent pin), PostgreSQL
+  `docker.io/library/postgres:18@sha256:64c8b0d3…` (manifest-list digest,
+  amd64+arm64; PG18 = the Database component's major)
+- **Chart dependency:** `common` from `oci://registry.drycc.cc/drycc/charts`
+- **Built image:** `registry.drycc.cc/drycc/quickwit:e2e-9f9944e-<epoch>`,
+  loaded with the python-dev init image and both fixtures, asserted via
+  `crictl images`
+
+Commands (from the repository root):
+
+```bash
+bash _tests/test_e2e_lib.sh   # 98 passed, 0 failed
+PROFILE=core _tests/quickwit-e2e.sh     # 6/6 PASS (fresh cluster)
+PROFILE=extended _tests/quickwit-e2e.sh # 8/8 PASS (fresh cluster)
+```
+
+Scenario results: `install`, `template`, `ingest-search`, `fluent-bit`,
+`grafana`, `persistence` all PASS in both profiles; `retention` and
+`upgrade-idempotency` PASS in the extended profile. Per-scenario durations
+are not instrumented in the harness log lines; the one timing-sensitive
+scenario is `retention`, which waits its full 180s bound (see below).
+
+Live-verified 0.9.3 semantics recorded during implementation (also in
+`_tests/README.md`):
+
+- ingest auto-creates a `logs-*` index from the template;
+- `commit=force` answers after the commit (`commit=wait` is rejected);
+- the searcher serves ES-compatible `_elastic/_msearch` with grafana-shaped
+  requests; quickwit search hits carry top-level `log`/`kubernetes.*`;
+- the wildcard `logs-x-*` does not match the index id `logs-x` in msearch;
+- the janitor removes expired splits while the index metadata lingers —
+  the retention scenario's weak contract is the live one;
+- the index config rejects `indexing_settings.timestamp_field`; the
+  timestamp field lives on the doc mapping and must be `fast`.
+
+Observations recorded during implementation:
+
+- **Dev-loop clusters share the kernel keyring quota.** Rootless podman
+  kind nodes each consume session keys against
+  `/proc/sys/kernel/keys/maxkeys` (200 per non-root user); three live
+  nodes plus a fresh install exhausted the quota
+  ("unable to create session key: disk quota exceeded"). The harness
+  preflight is unaffected; deleting unused dev clusters before a fresh run
+  avoids it. Dedicated e2e agents are unaffected.
+- **The harness cannot catch shell-quoting bugs.** The pod-level Ready wait
+  initially quoted `pod -l component=…` into a single kubectl argument;
+  every fake-binary test passed while the live run failed. Live runs are
+  the net for argument-shape regressions.

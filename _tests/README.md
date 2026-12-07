@@ -207,6 +207,15 @@ clusters`) and removes only a kubeconfig the harness created under
 On failure the harness dumps pods, events, per-workload logs, and the
 failure artifacts under `$E2E_TMP/diagnostics` before exiting.
 
+### Verification evidence
+
+Full verification of both profiles on fresh disposable clusters (2026-12-07,
+commit `9f9944e`, kind v0.33.0 / node v1.37.0, podman 5.8.1, helm v4.2.0,
+kubectl v1.36.1): `bash _tests/test_e2e_lib.sh` → 98 passed 0 failed;
+`PROFILE=core` → 6/6 PASS; `PROFILE=extended` → 8/8 PASS. The full evidence
+record, the live-verified 0.9.3 semantics, and the host-quota observations
+live in `docs/specs/2026-12-07-quickwit-e2e-design.md` §13.
+
 ### Harness unit tests
 
 ```bash
