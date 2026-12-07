@@ -168,6 +168,45 @@ scenario_ingest_search() {
     || fail "no split objects under storage:quickwit/indexes"
 }
 
+# scenario_persistence: replace every quickwit pod and prove nothing was
+# local-only — metadata from PostgreSQL, splits from RustFS. The hit set is
+# compared exactly against the ingested batch both before and after the
+# replacement (a 200 with fewer or different hits is a failure), and the
+# hook Job's template must survive too. Self-contained: an E2E_ONLY run on
+# a reused cluster ingests its own batch first (a fresh index per run
+# marker).
+scenario_persistence() {
+  if [ ! -s "$INGESTED_DOCS_FILE" ]; then
+    port_forward_indexer
+    port_forward_searcher
+    write_ingest_docs "$INGESTED_DOCS_FILE"
+    log "ingest $E2E_DOC_COUNT docs into $E2E_TEST_INDEX (commit=force)"
+    qw_ingest "$E2E_TEST_INDEX" "$INGESTED_DOCS_FILE" \
+      || fail "ingest into $E2E_TEST_INDEX failed"
+  fi
+
+  log "capture the hit set before the replacement"
+  local hits_before
+  hits_before=$(qw_search "$E2E_TEST_INDEX" "kubernetes.pod_name:$E2E_MARKER_POD") \
+    || fail "pre-replacement search on $E2E_TEST_INDEX failed"
+  assert_hits_match "$hits_before" "$INGESTED_DOCS_FILE" "$E2E_MARKER_POD" \
+    || fail "pre-replacement search results do not match the ingested batch"
+
+  log "delete every quickwit pod (all five services)"
+  kubectl -n "$QUICKWIT_NAMESPACE" delete pod -l app=drycc-quickwit
+  wait_workloads_ready
+  restart_port_forwards
+
+  log "search the same batch after the replacement"
+  local hits_after
+  hits_after=$(qw_search "$E2E_TEST_INDEX" "kubernetes.pod_name:$E2E_MARKER_POD") \
+    || fail "post-replacement search on $E2E_TEST_INDEX failed"
+  assert_hits_match "$hits_after" "$INGESTED_DOCS_FILE" "$E2E_MARKER_POD" \
+    || fail "hit set changed across the pod replacement"
+
+  template_api_ok || fail "the logs template did not survive the pod replacement"
+}
+
 selected_scenarios() {
   local all=("${CORE_SCENARIOS[@]+"${CORE_SCENARIOS[@]}"}")
   if [ "$PROFILE" = "extended" ]; then

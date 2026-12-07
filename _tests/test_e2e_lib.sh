@@ -1405,6 +1405,27 @@ check "ingest-search wires the searcher path and hit assertions" \
   ingest_search_wires_the_searcher_path
 check "template scenario uses qw_template_get" template_scenario_uses_the_template_get
 
+# ------------------------------------------ persistence scenario (Task 6)
+
+persistence_scenario_wires_the_replacement_contract() {
+  # The replacement contract: delete by the app label covering all five
+  # services, re-wait every workload, re-establish the forwards, compare the
+  # hit sets exactly, and re-check the template.
+  grep -q 'delete pod -l app=drycc-quickwit$' "$ORCHESTRATOR" || return 1
+  grep -q 'wait_workloads_ready' "$ORCHESTRATOR" || return 1
+  grep -q 'restart_port_forwards' "$ORCHESTRATOR" || return 1
+  grep -q 'template_api_ok' "$ORCHESTRATOR" || return 1
+  # Exact comparison before AND after the replacement (never just non-empty).
+  [ "$(grep -c 'assert_hits_match' "$ORCHESTRATOR")" -ge 2 ] || return 1
+  # Self-contained: an E2E_ONLY run ingests its own batch first.
+  grep -q 'INGESTED_DOCS_FILE' "$ORCHESTRATOR" || return 1
+  grep -q 'write_ingest_docs' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_ingest' "$ORCHESTRATOR" || return 1
+}
+
+check "persistence scenario wires the pod-replacement contract" \
+  persistence_scenario_wires_the_replacement_contract
+
 # --------------------------------------------------------------------- summary
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAILED"
