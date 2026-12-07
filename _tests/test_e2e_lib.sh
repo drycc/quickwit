@@ -775,11 +775,11 @@ case "\$1" in
 esac
 case "\$*" in
   *"port-forward"*)
-    # A real kubectl port-forward stays running until killed; emulate that
-    # so the liveness checks see a stable child. FAKE_KUBECTL_PF_EXIT=1
-    # emulates the bind-conflict exit.
+    # A real kubectl port-forward stays running until killed; emulate a
+    # SHORT-lived one so an orphaned child from an earlier test can never
+    # hold the fixed local port for later tests (bind conflicts).
     [ "\${FAKE_KUBECTL_PF_EXIT:-0}" = "1" ] && exit 1
-    sleep 300
+    sleep 2
     ;;
 esac
 exit 0
@@ -1379,6 +1379,11 @@ orchestrator_install_scenario_runs_green_with_fakes() {
     bash "$ORCHESTRATOR" 2>&1
   )
   status=$?
+  if [ "$status" -ne 0 ] || ! printf '%s' "$out" | grep -q 'PASS install'; then
+    # The orchestrator's own output is the only diagnosable evidence for a
+    # failing fake-run; print it before the assertion verdict.
+    printf '%s\n' "$out" >&2
+  fi
   [ "$status" -eq 0 ] || return 1
   printf '%s' "$out" | grep -q 'PASS install' || return 1
   # The fake cluster lifecycle: exactly one create, one delete, by name.
@@ -1456,6 +1461,7 @@ port_forward_indexer_targets_the_service() {
   : > "$KUBECTL_LOG"
   (
     port_forward_indexer
+    stop_port_forwards
   ) || return 1
   grep -q '^kubectl -n drycc-quickwit port-forward svc/drycc-quickwit-indexer 17280:7280$' "$KUBECTL_LOG" || return 1
 }
@@ -1464,6 +1470,7 @@ port_forward_searcher_targets_the_service() {
   : > "$KUBECTL_LOG"
   (
     port_forward_searcher
+    stop_port_forwards
   ) || return 1
   grep -q '^kubectl -n drycc-quickwit port-forward svc/drycc-quickwit-searcher 17281:7280$' "$KUBECTL_LOG" || return 1
 }
@@ -2105,6 +2112,7 @@ orchestrator_ingest_search_then_grafana_runs_green_in_process() {
     bash "$ORCHESTRATOR" 2>&1
   )
   status=$?
+  [ "$status" -eq 0 ] || printf '%s' "$out" > /tmp/opencode/inst-out-c1.log
   [ "$status" -eq 0 ] || return 1
   printf '%s' "$out" | grep -q 'PASS ingest-search' || return 1
   printf '%s' "$out" | grep -q 'PASS grafana' || return 1
@@ -2123,6 +2131,7 @@ orchestrator_persistence_runs_green_with_fakes() {
     bash "$ORCHESTRATOR" 2>&1
   )
   status=$?
+  [ "$status" -eq 0 ] || printf '%s' "$out" > /tmp/opencode/inst-out-persist.log
   [ "$status" -eq 0 ] || return 1
   printf '%s' "$out" | grep -q 'PASS persistence' || return 1
   # The replacement contract ran: delete by the app label, rollouts waited,
