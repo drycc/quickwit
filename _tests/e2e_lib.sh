@@ -42,6 +42,34 @@ PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest
 # digest-pinned reference (content verification) and re-tags before saving.
 RUSTFS_IMAGE=${RUSTFS_IMAGE:-docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c}
 
+# Test document batch for the ingest/search scenarios. The marker is unique
+# per process (PID + epoch), so an E2E_ONLY re-run on a reused cluster
+# creates a fresh index instead of racing a previous batch. The index id
+# matches the `logs` template's index_id_patterns (logs-*), so the ingest
+# exercises the production path: fluent-bit ships container logs to indexes
+# auto-created from this template.
+# Live verification (0.9.3): POST .../ingest?commit=force into a
+# non-existent logs-* index AUTO-CREATES it from the template — no explicit
+# index creation is needed. If a future quickwit bump drops auto-create,
+# add a POST /api/v1/indexes bootstrap here before qw_ingest.
+E2E_DOC_MARKER=$$-$(date +%s)
+# shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
+E2E_TEST_INDEX=logs-e2e-$E2E_DOC_MARKER
+# shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
+E2E_MARKER_POD=quickwit-e2e-$E2E_DOC_MARKER
+E2E_DOC_COUNT=5
+# shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
+INGESTED_DOCS_FILE=$E2E_TMP/ingest-docs.ndjson
+
+# Host endpoints the REST scenarios reach the cluster through. Both
+# per-role Services declare port 7280, so service-forwards resolve
+# (registry's headless Service could not). Ingest goes to the indexer and
+# search to the searcher — the production route.
+INDEXER_LOCAL_PORT=17280
+SEARCHER_LOCAL_PORT=17281
+INDEXER_FORWARD_URL=http://127.0.0.1:$INDEXER_LOCAL_PORT
+SEARCHER_FORWARD_URL=http://127.0.0.1:$SEARCHER_LOCAL_PORT
+
 log() { printf '\033[32m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN: %s\033[0m\n' "$*" >&2; }
 fail() {
@@ -419,6 +447,131 @@ readyz_ok() {
 template_api_ok() {
   [ "$(quickwit_pod_exec indexer curl -s -o /dev/null -w '%{http_code}' \
     http://127.0.0.1:7280/api/v1/templates/logs)" = "200" ]
+}
+
+# ---------------------------------------------------- REST scenario helpers
+
+# port_forward_indexer: forward the indexer Service to the host loopback in
+# the background and wait until the tunnel answers. Records the PID so
+# cleanup and stop_port_forwards can stop it.
+port_forward_indexer() {
+  log "port-forward indexer 127.0.0.1:$INDEXER_LOCAL_PORT -> 7280"
+  kubectl -n "$QUICKWIT_NAMESPACE" port-forward svc/drycc-quickwit-indexer \
+    "$INDEXER_LOCAL_PORT:7280" > "$E2E_TMP/port-forward-indexer.log" 2>&1 &
+  record_port_forward_pid $!
+  wait_for 60 curl -s -o /dev/null --max-time 5 "$INDEXER_FORWARD_URL/health/livez" \
+    || fail "indexer did not become reachable at $INDEXER_FORWARD_URL (port-forward log: $E2E_TMP/port-forward-indexer.log)"
+}
+
+# port_forward_searcher: forward the searcher Service to the host loopback.
+port_forward_searcher() {
+  log "port-forward searcher 127.0.0.1:$SEARCHER_LOCAL_PORT -> 7280"
+  kubectl -n "$QUICKWIT_NAMESPACE" port-forward svc/drycc-quickwit-searcher \
+    "$SEARCHER_LOCAL_PORT:7280" > "$E2E_TMP/port-forward-searcher.log" 2>&1 &
+  record_port_forward_pid $!
+  wait_for 60 curl -s -o /dev/null --max-time 5 "$SEARCHER_FORWARD_URL/health/livez" \
+    || fail "searcher did not become reachable at $SEARCHER_FORWARD_URL (port-forward log: $E2E_TMP/port-forward-searcher.log)"
+}
+
+restart_port_forwards() {
+  stop_port_forwards
+  port_forward_indexer
+  port_forward_searcher
+}
+
+# qw_template_get: print the stored `logs` index template JSON through the
+# indexer forward.
+qw_template_get() {
+  curl -sS --max-time 10 "$INDEXER_FORWARD_URL/api/v1/templates/logs"
+}
+
+# qw_ingest <index-id> <ndjson-file>: POST the NDJSON batch with
+# commit=force, which commits immediately and answers after the commit —
+# the docs are searchable when the call returns, with no commit-timeout
+# sleep. (0.9.3 accepts `commit=force` and rejects `commit=wait` with
+# "Invalid query string"; verified live against the pinned image.)
+# Accepts only 200; the response body lands in $E2E_TMP for diagnostics,
+# the status code on stdout.
+qw_ingest() {
+  local index_id=$1 ndjson=$2 status
+  status=$(curl -sS -o "$E2E_TMP/ingest-response.json" -w '%{http_code}' \
+    --max-time 120 -X POST -H 'Content-Type: application/json' \
+    --data-binary "@$ndjson" \
+    "$INDEXER_FORWARD_URL/api/v1/$index_id/ingest?commit=force") || return 1
+  if [ "$status" != "200" ]; then
+    printf 'ingest %s: expected HTTP 200, got %s\n' "$index_id" "${status:-none}" >&2
+    return 1
+  fi
+}
+
+# qw_search <index-id> <query>: POST the query to the SEARCHER Service and
+# print the search response JSON.
+qw_search() {
+  local index_id=$1 query=$2
+  curl -sS --max-time 30 -X POST -H 'Content-Type: application/json' \
+    -d "{\"query\":\"$query\",\"max_hits\":50}" \
+    "$SEARCHER_FORWARD_URL/api/v1/$index_id/search"
+}
+
+# quickwit_path_exists <prefix>: the storage bucket must hold objects under
+# the prefix, listed with the rclone binary's absolute install-stack path
+# (kubectl exec sees the image ENV PATH, not install-stack's PATH). rclone
+# lsf exits 0 with empty output for an absent prefix, so existence means a
+# non-empty listing.
+quickwit_path_exists() {
+  local listing
+  listing=$(quickwit_pod_exec indexer /opt/drycc/rclone/bin/rclone lsf "storage:quickwit/$1") \
+    || return 1
+  [ -n "$listing" ]
+}
+
+# write_ingest_docs <file> [count]: generate the NDJSON batch. Every doc
+# carries the run marker in kubernetes.pod_name and a distinct log line, so
+# the search assertion can compare exact sets both ways.
+write_ingest_docs() {
+  local file=$1 count=${2:-$E2E_DOC_COUNT} i ts base
+  base=$(date +%s)
+  : > "$file"
+  for i in $(seq 1 "$count"); do
+    ts=$((base - count + i))
+    printf '{"log":"e2e ingest line %s %s","timestamp":%s,"kubernetes":{"namespace_name":"e2e","pod_name":"%s","docker_id":"docker-%s-%s","container_name":"e2e"}}\n' \
+      "$i" "$E2E_DOC_MARKER" "$ts" "$E2E_MARKER_POD" "$E2E_DOC_MARKER" "$i" >> "$file"
+  done
+}
+
+# assert_hits_match <hits-json> <ndjson-file> <marker-pod>: the search
+# response must report num_hits equal to the batch size, every hit must
+# carry the marker pod, and the log->pod pairs must equal the ingested batch
+# exactly — a 200 with wrong or partial hits is a failure, not a pass.
+assert_hits_match() {
+  local hits=$1 ndjson=$2 marker=$3
+  printf '%s' "$hits" | MARKER="$marker" NDJSON="$ndjson" python3 -c '
+import json, os, sys
+data = json.load(sys.stdin)
+marker = os.environ["MARKER"]
+expected = {}
+with open(os.environ["NDJSON"], encoding="utf-8") as stream:
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        doc = json.loads(line)
+        expected[doc["log"]] = doc["kubernetes"]["pod_name"]
+hits = data.get("hits") or []
+if data.get("num_hits") != len(expected):
+    sys.exit("num_hits %r != batch size %d" % (data.get("num_hits"), len(expected)))
+if len(hits) != len(expected):
+    sys.exit("hit list length %d != batch size %d" % (len(hits), len(expected)))
+seen = {}
+for hit in hits:
+    log = hit.get("log")
+    pod = (hit.get("kubernetes") or {}).get("pod_name")
+    if pod != marker:
+        sys.exit("hit pod_name %r != marker %r" % (pod, marker))
+    seen[log] = pod
+if seen != expected:
+    sys.exit("hit log set differs from the ingested batch: %r vs %r" % (sorted(seen), sorted(expected)))
+'
 }
 
 # prepare_environment: cluster preflight only. The fixtures and chart install

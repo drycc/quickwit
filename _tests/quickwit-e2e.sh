@@ -120,6 +120,54 @@ scenario_install() {
     || fail "GET /api/v1/templates/logs did not answer 200 (hook Job evidence)"
 }
 
+# scenario_template: the chart-rendered `logs` index template, asserted as
+# exact JSON through the indexer forward — template_id, the index id
+# patterns fluent-bit relies on, and the retention period from
+# logIndexRetention (chart default "30 days"; _tests/values.yaml does not
+# override it).
+scenario_template() {
+  port_forward_indexer
+  local body
+  body=$(qw_template_get) || fail "GET /api/v1/templates/logs failed"
+  printf '%s' "$body" | python3 -c '
+import json, sys
+template = json.load(sys.stdin)
+if template.get("template_id") != "logs":
+    sys.exit("template_id is %r, expected logs" % template.get("template_id"))
+if template.get("index_id_patterns") != ["logs-*"]:
+    sys.exit("index_id_patterns is %r, expected [logs-*]" % template.get("index_id_patterns"))
+retention = template.get("retention") or {}
+if retention.get("period") != "30 days":
+    sys.exit("retention period is %r, expected 30 days" % retention.get("period"))
+' || fail "the stored logs template does not match the chart's rendered values"
+}
+
+# scenario_ingest_search: the production log path end to end — an NDJSON
+# batch into a logs-* index through the indexer (commit=force), the same
+# docs back through a searcher field query, and the split objects in RustFS.
+# The index auto-creates from the template on first ingest (verified live
+# against 0.9.3; see the note on E2E_TEST_INDEX in e2e_lib.sh).
+scenario_ingest_search() {
+  port_forward_indexer
+  port_forward_searcher
+  write_ingest_docs "$INGESTED_DOCS_FILE"
+
+  log "ingest $E2E_DOC_COUNT docs into $E2E_TEST_INDEX (commit=force)"
+  qw_ingest "$E2E_TEST_INDEX" "$INGESTED_DOCS_FILE" \
+    || fail "ingest into $E2E_TEST_INDEX failed"
+
+  log "search the batch back through the searcher"
+  local hits
+  hits=$(qw_search "$E2E_TEST_INDEX" "kubernetes.pod_name:$E2E_MARKER_POD") \
+    || fail "search on $E2E_TEST_INDEX failed"
+  assert_hits_match "$hits" "$INGESTED_DOCS_FILE" "$E2E_MARKER_POD" \
+    || fail "search results do not match the ingested batch"
+
+  log "assert split objects exist in the storage bucket"
+  quickwit_path_exists indexes \
+    || fail "no split objects under storage:quickwit/indexes"
+}
+
 selected_scenarios() {
   local all=("${CORE_SCENARIOS[@]+"${CORE_SCENARIOS[@]}"}")
   if [ "$PROFILE" = "extended" ]; then

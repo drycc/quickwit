@@ -113,10 +113,8 @@ cat > "$FAKE_BIN/curl" << 'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-cat > "$FAKE_BIN/python3" << 'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
+# No fake python3: the hit-assertion helper runs real stdlib python, and
+# require_cmd python3 resolves the host interpreter.
 chmod +x "$FAKE_BIN/kind" "$FAKE_BIN/kubectl" "$FAKE_BIN/helm" "$FAKE_BIN/podman" "$FAKE_BIN/curl" "$FAKE_BIN/python3"
 export PATH="$FAKE_BIN:$PATH"
 
@@ -894,6 +892,7 @@ case "\$*" in
   *"api/v1/templates/logs"*) printf '%s\n' "\${FAKE_QW_TEMPLATE_STATUS:-200}" ;;
   *"pg_tables"*) printf '%s\n' "\${FAKE_QW_TABLES:-7}" ;;
   *"rclone lsd storage:quickwit"*) [ "\${FAKE_QW_BUCKET:-1}" = "1" ] || exit 1 ;;
+  *"rclone lsf storage:quickwit"*) printf '%s' "\${FAKE_QW_RCLONE_LSF:-}" ;;
   *"printenv POSTGRES_USER"*) printf 'e2e-quickwit\n' ;;
   *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-registry.drycc.cc/drycc/quickwit:e2e-existing}" ;;
 esac
@@ -1139,6 +1138,9 @@ orchestrator_install_scenario_runs_green_with_fakes() {
     export PROFILE=core
     export E2E_ONLY=install
     export CLUSTER=drycc-quickwit-e2e-fake-install
+    # cleanup removes this run's E2E_TMP; keep it away from the shared dir.
+    export E2E_TMP="$TEST_TMP/orch-install-e2e"
+    mkdir -p "$E2E_TMP/bin"
     bash "$ORCHESTRATOR" 2>&1
   )
   status=$?
@@ -1187,6 +1189,221 @@ check "upgrade_chart derives the tag from the live deployment when VERSION is un
   upgrade_chart_derives_the_tag_from_the_live_deployment
 check "orchestrator --only install runs green end to end on fakes" \
   orchestrator_install_scenario_runs_green_with_fakes
+
+# -------------------------------------- template/ingest scenarios (Task 5)
+
+# A fake curl: writes FAKE_CURL_BODY to any -o target and prints the canned
+# body to stdout when no -o is given; with both -o and -w it prints the
+# canned status code instead (qw_ingest parses stdout as the code).
+CURL_LOG="$TEST_TMP/curl.log"
+cat > "$FAKE_BIN/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$CURL_LOG"
+has_o=0
+prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-o" ]; then printf '%s' "\${FAKE_CURL_BODY:-}" > "\$a"; has_o=1; fi
+  prev="\$a"
+done
+if [ "\$has_o" = "1" ] && printf '%s\n' "\$*" | grep -q -- '-w'; then
+  printf '%s' "\${FAKE_CURL_CODE:-200}"
+elif [ "\$has_o" = "0" ]; then
+  printf '%s' "\${FAKE_CURL_BODY:-}"
+fi
+exit \${FAKE_CURL_EXIT:-0}
+EOF
+chmod +x "$FAKE_BIN/curl"
+
+port_forward_indexer_targets_the_service() {
+  : > "$KUBECTL_LOG"
+  (
+    port_forward_indexer
+  ) || return 1
+  grep -q '^kubectl -n drycc-quickwit port-forward svc/drycc-quickwit-indexer 17280:7280$' "$KUBECTL_LOG" || return 1
+}
+
+port_forward_searcher_targets_the_service() {
+  : > "$KUBECTL_LOG"
+  (
+    port_forward_searcher
+  ) || return 1
+  grep -q '^kubectl -n drycc-quickwit port-forward svc/drycc-quickwit-searcher 17281:7280$' "$KUBECTL_LOG" || return 1
+}
+
+port_forwards_record_pids_for_cleanup() {
+  (
+    port_forward_indexer
+    port_forward_searcher
+    [ "${#E2E_PORT_FORWARD_PIDS[@]}" -eq 2 ] || return 1
+    stop_port_forwards
+    [ "${#E2E_PORT_FORWARD_PIDS[@]}" -eq 0 ] || return 1
+  )
+}
+
+qw_ingest_posts_to_the_indexer_with_commit_wait() {
+  : > "$CURL_LOG"
+  printf '{"log":"x"}\n' > "$E2E_TMP/docs.ndjson"
+  (
+    export FAKE_CURL_CODE=200
+    qw_ingest "logs-e2e-test" "$E2E_TMP/docs.ndjson"
+  ) || return 1
+  grep -q -- '-X POST' "$CURL_LOG" || return 1
+  grep -q 'Content-Type: application/json' "$CURL_LOG" || return 1
+  grep -q -- "--data-binary @$E2E_TMP/docs.ndjson" "$CURL_LOG" || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/logs-e2e-test/ingest?commit=force$' "$CURL_LOG" || return 1
+}
+
+qw_ingest_rejects_non_200() {
+  : > "$CURL_LOG"
+  local status
+  out=$(
+    export FAKE_CURL_CODE=500
+    qw_ingest "logs-e2e-test" "$E2E_TMP/docs.ndjson" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  # The ingest ran and the helper names the rejected status.
+  grep -q 'ingest?commit=force' "$CURL_LOG" || return 1
+  printf '%s' "$out" | grep -q '500' || return 1
+}
+
+qw_search_posts_to_the_searcher() {
+  : > "$CURL_LOG"
+  local out
+  out=$(
+    export FAKE_CURL_BODY='{"num_hits":1}'
+    qw_search "logs-e2e-test" "kubernetes.pod_name:abc"
+  ) || return 1
+  [ "$out" = '{"num_hits":1}' ] || return 1
+  grep -q 'http://127.0.0.1:17281/api/v1/logs-e2e-test/search$' "$CURL_LOG" || return 1
+  grep -q -- '-X POST' "$CURL_LOG" || return 1
+  grep -q 'kubernetes.pod_name:abc' "$CURL_LOG" || return 1
+}
+
+qw_template_get_fetches_from_the_indexer() {
+  : > "$CURL_LOG"
+  local out
+  out=$(
+    export FAKE_CURL_BODY='{"template_id":"logs"}'
+    qw_template_get
+  ) || return 1
+  [ "$out" = '{"template_id":"logs"}' ] || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/templates/logs$' "$CURL_LOG" || return 1
+  # A GET: no -X POST anywhere on the invocation.
+  if grep -q -- '-X POST' "$CURL_LOG"; then
+    return 1
+  fi
+}
+
+quickwit_path_exists_requires_a_listing() {
+  (
+    export FAKE_QW_RCLONE_LSF="indexes/abc/"
+    quickwit_path_exists indexes
+  ) || return 1
+  if (
+    export FAKE_QW_RCLONE_LSF=""
+    quickwit_path_exists indexes
+  ); then
+    return 1
+  fi
+}
+
+assert_hits_match_accepts_an_exact_set() {
+  local ndjson="$E2E_TMP/hits.ndjson"
+  printf '{"log":"line 1 m","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  printf '{"log":"line 2 m","timestamp":101,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' >> "$ndjson"
+  local hits='{"num_hits":2,"hits":[{"log":"line 1 m","kubernetes":{"pod_name":"quickwit-e2e-m"}},{"log":"line 2 m","kubernetes":{"pod_name":"quickwit-e2e-m"}}]}'
+  assert_hits_match "$hits" "$ndjson" "quickwit-e2e-m"
+}
+
+assert_hits_match_rejects_wrong_counts() {
+  local ndjson="$E2E_TMP/hits2.ndjson" out status
+  printf '{"log":"line 1 m","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  local hits='{"num_hits":5,"hits":[{"log":"line 1 m","kubernetes":{"pod_name":"quickwit-e2e-m"}}]}'
+  out=$(assert_hits_match "$hits" "$ndjson" "quickwit-e2e-m" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'num_hits' || return 1
+}
+
+assert_hits_match_rejects_a_missing_marker() {
+  local ndjson="$E2E_TMP/hits3.ndjson" out status
+  printf '{"log":"line 1 m","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  local hits='{"num_hits":1,"hits":[{"log":"line 1 m","kubernetes":{"pod_name":"other-pod"}}]}'
+  out=$(assert_hits_match "$hits" "$ndjson" "quickwit-e2e-m" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'pod_name' || return 1
+}
+
+assert_hits_match_rejects_different_logs() {
+  local ndjson="$E2E_TMP/hits4.ndjson" out status
+  printf '{"log":"line 1 m","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  local hits='{"num_hits":1,"hits":[{"log":"tampered","kubernetes":{"pod_name":"quickwit-e2e-m"}}]}'
+  out=$(assert_hits_match "$hits" "$ndjson" "quickwit-e2e-m" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'log' || return 1
+}
+
+orchestrator_template_scenario_runs_green_with_fakes() {
+  local out status
+  out=$(
+    export PATH="$FAKE_BIN:$PATH"
+    export PROFILE=core
+    export E2E_ONLY=template
+    export CLUSTER=drycc-quickwit-e2e-fake-template
+    export FAKE_CURL_BODY='{"version":"0.9","template_id":"logs","index_id_patterns":["logs-*"],"retention":{"period":"30 days","schedule":"daily"}}'
+    # cleanup removes this run's E2E_TMP; keep it away from the shared dir.
+    export E2E_TMP="$TEST_TMP/orch-template-e2e"
+    mkdir -p "$E2E_TMP/bin"
+    bash "$ORCHESTRATOR" 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'PASS template' || return 1
+}
+
+ingest_search_wires_the_searcher_path() {
+  # Intentional literal: the grep matches the scenario's source text.
+  # shellcheck disable=SC2016
+  grep -q 'qw_search "$E2E_TEST_INDEX"' "$ORCHESTRATOR" || return 1
+  grep -q 'port_forward_searcher' "$ORCHESTRATOR" || return 1
+  grep -q 'assert_hits_match' "$ORCHESTRATOR" || return 1
+  grep -q 'commit=force' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+}
+
+template_scenario_uses_the_template_get() {
+  grep -q 'qw_template_get' "$ORCHESTRATOR" || return 1
+}
+
+check "port_forward_indexer forwards the indexer Service on 17280" \
+  port_forward_indexer_targets_the_service
+check "port_forward_searcher forwards the searcher Service on 17281" \
+  port_forward_searcher_targets_the_service
+check "port forwards record their PIDs for stop_port_forwards" \
+  port_forwards_record_pids_for_cleanup
+check "qw_ingest POSTs the NDJSON file to the indexer with commit=wait" \
+  qw_ingest_posts_to_the_indexer_with_commit_wait
+check "qw_ingest rejects a non-200 ingest" qw_ingest_rejects_non_200
+check "qw_search POSTs the query to the searcher Service" qw_search_posts_to_the_searcher
+check "qw_template_get GETs the template from the indexer" \
+  qw_template_get_fetches_from_the_indexer
+check "quickwit_path_exists requires a non-empty listing" \
+  quickwit_path_exists_requires_a_listing
+check "assert_hits_match accepts an exact hit set" \
+  assert_hits_match_accepts_an_exact_set
+check "assert_hits_match rejects a wrong hit count" \
+  assert_hits_match_rejects_wrong_counts
+check "assert_hits_match rejects a missing marker pod" \
+  assert_hits_match_rejects_a_missing_marker
+check "assert_hits_match rejects different log values" \
+  assert_hits_match_rejects_different_logs
+check "orchestrator --only template runs green end to end on fakes" \
+  orchestrator_template_scenario_runs_green_with_fakes
+check "ingest-search wires the searcher path and hit assertions" \
+  ingest_search_wires_the_searcher_path
+check "template scenario uses qw_template_get" template_scenario_uses_the_template_get
 
 # --------------------------------------------------------------------- summary
 
