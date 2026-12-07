@@ -392,14 +392,18 @@ QUICKWIT_IMAGE_REPO=registry.drycc.cc/drycc/quickwit
 # run's kind cluster. VERSION defaults to e2e-<git short sha>-<epoch>
 # (unique per run, traceable to the commit) and is exported for
 # install_chart's --set imageTag. CODENAME selects the base image tag the
-# Dockerfile builds from (the CI build secret's current value is trixie).
+# Dockerfile builds from: it is injected by Woodpecker (from_secret) and
+# MUST be provided by the caller — it is never defaulted, so a run without
+# the CI secret fails loudly here instead of building against an
+# uncontrolled base image.
 build_and_load() {
   require_cmd make git
+  : "${CODENAME:?CODENAME is not set: it is injected by Woodpecker and must be passed (no default)}"
   VERSION=${VERSION:-e2e-$(git -C "$REPO_ROOT" rev-parse --short HEAD)-$(date +%s)}
   export VERSION
-  log "build quickwit image $QUICKWIT_IMAGE_REPO:$VERSION"
+  log "build quickwit image $QUICKWIT_IMAGE_REPO:$VERSION (CODENAME=$CODENAME)"
   make -C "$REPO_ROOT" podman-build \
-    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
+    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="$CODENAME"
   kind_load_image "$QUICKWIT_IMAGE_REPO:$VERSION"
   kind_load_image "$PYTHON_DEV_IMAGE"
   kind_load_image "$RUSTFS_IMAGE"
@@ -592,7 +596,9 @@ qw_template_get() {
 # the docs are searchable when the call returns, with no commit-timeout
 # sleep. (0.9.3 accepts `commit=force` and rejects `commit=wait` with
 # "Invalid query string"; verified live against the pinned image.)
-# Accepts only 200; the response body lands in $E2E_TMP for diagnostics,
+# Accepts only 200 AND a response with zero rejected documents: a strict
+# schema silently drops malformed docs while the endpoint answers 200
+# (verified live). The response body lands in $E2E_TMP for diagnostics,
 # the status code on stdout.
 qw_ingest() {
   local index_id=$1 ndjson=$2 status
@@ -602,6 +608,15 @@ qw_ingest() {
     "$INDEXER_FORWARD_URL/api/v1/$index_id/ingest?commit=force") || return 1
   if [ "$status" != "200" ]; then
     printf 'ingest %s: expected HTTP 200, got %s\n' "$index_id" "${status:-none}" >&2
+    return 1
+  fi
+  if ! python3 -c '
+import json, sys
+response = json.load(open(sys.argv[1]))
+rejected = response.get("num_rejected_docs") or 0
+sys.exit("the ingest response reports %s rejected documents" % rejected) if rejected > 0 else None
+' "$E2E_TMP/ingest-response.json"; then
+    printf 'ingest %s: the response reports rejected documents\n' "$index_id" >&2
     return 1
   fi
 }
@@ -679,15 +694,21 @@ if seen != expected:
 # ---------------------------------------------------- retention helpers
 
 # write_retention_index_config <file> <index-id>: the minimal strict index
-# config with a 1-minute retention — expired within a janitor cycle. The
-# index_uri is derived from default_index_root_uri (s3://quickwit/indexes),
-# so the expired splits land in the same RustFS bucket.
+# config with a 1-minute retention and an every-minute evaluation schedule —
+# expired within a janitor cycle. The
+# index_uri is PINNED to the same S3 root the auto-created indexes get
+# (s3://quickwit/indexes, the chart's default_index_root_uri): API-created
+# indexes do NOT inherit that default (verified live — without an explicit
+# index_uri the splits land on the pod's local disk and never reach the
+# bucket), and the whole scenario is meaningless unless the expired splits
+# are S3 objects the janitor has to remove.
 write_retention_index_config() {
   local file=$1 index_id=$2
   cat > "$file" << EOF
 {
   "version": "0.9",
   "index_id": "$index_id",
+  "index_uri": "s3://quickwit/indexes/$index_id",
   "doc_mapping": {
     "mode": "strict",
     "field_mappings": [
@@ -698,7 +719,7 @@ write_retention_index_config() {
   },
   "retention": {
     "period": "1 minute",
-    "schedule": "hourly"
+    "schedule": "0 * * * * *"
   }
 }
 EOF
@@ -723,11 +744,6 @@ qw_index_create() {
   fi
 }
 
-# qw_index_status <index-id>: print the GET status code for the index.
-qw_index_status() {
-  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
-    "$INDEXER_FORWARD_URL/api/v1/indexes/$1"
-}
 
 # quickwit_path_listing <prefix>: sorted listing under the prefix, for
 # before/after comparison across the janitor cycle (Registry precedent).
@@ -738,44 +754,24 @@ quickwit_path_listing() {
   printf '%s\n' "$listing" | sort
 }
 
-# retention_enforced <index-id> <before-listing-file>: the janitor's work is
-# only provable when BOTH are true — the index metadata is gone (404) and
-# the bucket's indexes/ listing is byte-identical to the pre-create capture,
-# so the expired index's split objects are gone and nothing new remains.
-# (0.9.3 metadata carries no uid field — verified live — so the split set
-# is scoped by listing diff instead of a per-uid prefix.)
-retention_enforced() {
-  [ "$(qw_index_status "$1")" = "404" ] || return 1
-  local now
-  now=$(quickwit_path_listing indexes) || return 1
-  [ "$now" = "$(cat "$2")" ]
-}
-
-# retention_index_uploaded <before-listing-file>: proof the retention index
-# actually added split objects after its ingest. Statuses: 0 uploaded,
-# 1 nothing new (the poll would wait forever), 2 the observation itself
-# failed (never a positive answer).
-retention_index_uploaded() {
-  local now
-  now=$(quickwit_path_listing indexes) || return 2
-  if [ "$now" != "$(cat "$1")" ]; then
-    return 0
-  fi
-  return 1
-}
-
-# retention_weak_held <before-listing-file>: the weak retention contract —
-# the expired splits are gone (the listing is back to the pre-create set)
-# while the index metadata may linger. Statuses: 0 held, 1 not held,
-# 2 the observation failed (a storage or rclone outage must never read as
-# "splits gone").
-retention_weak_held() {
-  local now
-  now=$(quickwit_path_listing indexes) || return 2
-  if [ "$now" = "$(cat "$1")" ]; then
-    return 0
-  fi
-  return 1
+# retention_split_marked <index-id>: the OBSERVABLE retention contract in
+# quickwit 0.9.3 — the janitor's retention policy executor marks expired
+# splits MarkedForDeletion in the metastore. The physical S3 object is
+# removed only after QW_SPLIT_DELETION_GRACE_PERIOD_SECS (default 1920s =
+# 32 minutes, verified live), which is beyond a CI bound, so the marked
+# state is the enforcement this suite pins.
+retention_split_marked() {
+  local body
+  body=$(curl -sS --max-time 10 "$INDEXER_FORWARD_URL/api/v1/$1/splits") || return 1
+  printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+splits = data.get("splits") or []
+for split in splits:
+    if (split.get("split_state") or "") == "MarkedForDeletion":
+        sys.exit(0)
+sys.exit("no split is MarkedForDeletion (states: %r)" % [s.get("split_state") for s in splits])
+'
 }
 
 # template_retention_period: print the stored logs template's retention

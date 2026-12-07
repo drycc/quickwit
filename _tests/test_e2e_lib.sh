@@ -1141,6 +1141,7 @@ build_and_load_builds_and_preloads_four_images() {
   (
     export CLUSTER=drycc-quickwit-e2e-build
     export VERSION=$QW_TAG
+    export CODENAME=trixie
     build_and_load
   ) || return 1
   grep -q "^make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$QW_TAG CODENAME=trixie\$" "$MAKE_LOG" || return 1
@@ -1161,11 +1162,26 @@ build_and_load_default_version_tracks_the_commit() {
   (
     export CLUSTER=drycc-quickwit-e2e-build
     unset VERSION
+    export CODENAME=trixie
     build_and_load > /dev/null
   ) || return 1
   local sha
   sha=$(git -C "$REPO_ROOT" rev-parse --short HEAD)
   grep -q "VERSION=e2e-$sha-[0-9]* " "$MAKE_LOG" || return 1
+}
+
+build_and_load_requires_codename() {
+  # CODENAME is injected by Woodpecker and never defaulted: a run without
+  # it must fail loudly instead of building against an uncontrolled base.
+  local out status
+  out=$(
+    export CLUSTER=drycc-quickwit-e2e-build
+    unset CODENAME
+    build_and_load 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'CODENAME' || return 1
 }
 
 install_chart_builds_dependency_then_upgrades() {
@@ -1317,6 +1333,7 @@ ensure_base_install_installs_when_absent() {
     export CLUSTER=drycc-quickwit-e2e-ensure
     export FAKE_HELM_STATUS=1
     export VERSION=$QW_TAG
+    export CODENAME=trixie
     ensure_base_install
   ) || return 1
   grep -q 'dependency build' "$HELM_LOG" || return 1
@@ -1355,6 +1372,7 @@ orchestrator_install_scenario_runs_green_with_fakes() {
     export PROFILE=core
     export E2E_ONLY=install
     export CLUSTER=drycc-quickwit-e2e-fake-install
+    export CODENAME=trixie
     # cleanup removes this run's E2E_TMP; keep it away from the shared dir.
     export E2E_TMP="$TEST_TMP/orch-install-e2e"
     mkdir -p "$E2E_TMP/bin"
@@ -1382,6 +1400,8 @@ check "build_and_load builds via make and preloads four images" \
   build_and_load_builds_and_preloads_four_images
 check "build_and_load defaults VERSION to e2e-<git sha>-<epoch>" \
   build_and_load_default_version_tracks_the_commit
+check "build_and_load requires the injected CODENAME (no default)" \
+  build_and_load_requires_codename
 check "install_chart builds the dependency before upgrading with IfNotPresent" \
   install_chart_builds_dependency_then_upgrades
 check "install_chart fails loudly without VERSION" install_chart_requires_version
@@ -1416,10 +1436,11 @@ CURL_LOG="$TEST_TMP/curl.log"
 cat > "$FAKE_BIN/curl" << EOF
 #!/usr/bin/env bash
 printf 'curl %s\n' "\$*" >> "$CURL_LOG"
+default_body='{"num_rejected_docs": 0, "num_ingested_docs": 0}'
 has_o=0
 prev=""
 for a in "\$@"; do
-  if [ "\$prev" = "-o" ]; then printf '%s' "\${FAKE_CURL_BODY:-}" > "\$a"; has_o=1; fi
+  if [ "\$prev" = "-o" ]; then printf '%s' "\${FAKE_CURL_BODY:-\$default_body}" > "\$a"; has_o=1; fi
   prev="\$a"
 done
 if [ "\$has_o" = "1" ] && printf '%s\n' "\$*" | grep -q -- '-w'; then
@@ -1570,6 +1591,7 @@ orchestrator_template_scenario_runs_green_with_fakes() {
     export PROFILE=core
     export E2E_ONLY=template
     export CLUSTER=drycc-quickwit-e2e-fake-template
+    export CODENAME=trixie
     export FAKE_CURL_BODY='{"version":"0.9","template_id":"logs","index_id_patterns":["logs-*"],"retention":{"period":"30 days","schedule":"daily"}}'
     # cleanup removes this run's E2E_TMP; keep it away from the shared dir.
     export E2E_TMP="$TEST_TMP/orch-template-e2e"
@@ -1727,6 +1749,7 @@ write_retention_index_config_pins_short_retention() {
   local file="$E2E_TMP/retention-cfg.json"
   write_retention_index_config "$file" "logs-retention-test"
   grep -q '"index_id": *"logs-retention-test"' "$file" || return 1
+  grep -q '"index_uri": *"s3://quickwit/indexes/logs-retention-test"' "$file" || return 1
   grep -q '"period": *"1 minute"' "$file" || return 1
   grep -q '"timestamp_field": *"timestamp"' "$file" || return 1
   grep -q '"input_formats": *\["unix_timestamp"\]' "$file" || return 1
@@ -1740,14 +1763,6 @@ write_retention_index_config_pins_short_retention() {
   fi
 }
 
-qw_index_status_prints_the_code() {
-  local out
-  out=$(
-    export FAKE_CURL_CODE=404
-    qw_index_status "logs-retention-test"
-  )
-  [ "$out" = "404" ]
-}
 
 qw_index_uid_prints_the_uid() {
   local out
@@ -1758,32 +1773,6 @@ qw_index_uid_prints_the_uid() {
   [ "$out" = "018f3a2b" ]
 }
 
-retention_enforced_requires_404_and_the_pre_create_listing() {
-  local before="$E2E_TMP/before-listing"
-  printf 'indexes/018f3a2b/\nindexes/0199zzzz/\n' | sort > "$before"
-  if (
-    export FAKE_CURL_CODE=200
-    export FAKE_QW_INDEXES_LISTING="indexes/018f3a2b/
-indexes/0199zzzz/
-indexes/0177new/"
-    retention_enforced "logs-retention-test" "$before"
-  ); then
-    return 1
-  fi
-  (
-    export FAKE_CURL_CODE=404
-    export FAKE_QW_INDEXES_LISTING="indexes/018f3a2b/
-indexes/0199zzzz/
-indexes/0177new/"
-    retention_enforced "logs-retention-test" "$before"
-  ) && return 1
-  (
-    export FAKE_CURL_CODE=404
-    export FAKE_QW_INDEXES_LISTING="indexes/018f3a2b/
-indexes/0199zzzz/"
-    retention_enforced "logs-retention-test" "$before"
-  )
-}
 
 template_retention_period_prints_the_period() {
   local out
@@ -1794,25 +1783,14 @@ template_retention_period_prints_the_period() {
   [ "$out" = "30 days" ]
 }
 
-retention_scenario_wires_the_full_path() {
-  grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
-  grep -q 'write_retention_index_config' "$ORCHESTRATOR" || return 1
-  grep -q 'qw_index_create' "$ORCHESTRATOR" || return 1
-  grep -q 'wait_for 180 retention_enforced' "$ORCHESTRATOR" || return 1
-  grep -q 'template_retention_period' "$ORCHESTRATOR" || return 1
-}
 
 check "qw_index_create POSTs the config to the indexer" \
   qw_index_create_posts_the_config
 check "qw_index_create rejects a non-200 create" qw_index_create_rejects_non_200
 check "write_retention_index_config pins the 1-second retention" \
   write_retention_index_config_pins_short_retention
-check "qw_index_status prints the HTTP code" qw_index_status_prints_the_code
-check "retention_enforced requires 404 AND the pre-create listing" \
-  retention_enforced_requires_404_and_the_pre_create_listing
 check "template_retention_period prints the retention period" \
   template_retention_period_prints_the_period
-check "retention scenario wires the full path" retention_scenario_wires_the_full_path
 
 # ------------------------------------- fluent-bit/grafana scenarios (Task 7b)
 
@@ -2053,19 +2031,38 @@ indexes/c/"
   [ "$st" -eq 1 ] || return 1
 }
 
-retention_scenario_wires_the_listing_guards() {
-  grep -q 'retention_index_uploaded' "$ORCHESTRATOR" || return 1
-  grep -q 'retention_weak_held' "$ORCHESTRATOR" || return 1
-  # The weak branch must never treat a failed observation as success.
-  if grep -A4 'weak contract held' "$ORCHESTRATOR" | grep -q 'warn'; then
-    grep -B6 'weak contract held' "$ORCHESTRATOR" | grep -q 'retention_weak_held' || return 1
-  fi
+retention_split_marked_accepts_the_marked_state() {
+  (
+    export FAKE_CURL_BODY='{"splits":[{"split_state":"MarkedForDeletion","split_id":"01ABC"}]}'
+    retention_split_marked "logs-retention-test"
+  ) || return 1
 }
 
-check "retention listing helpers distinguish uploaded/held/failed" \
-  retention_listing_helpers_distinguish_outcomes
-check "retention scenario wires the listing guards" \
-  retention_scenario_wires_the_listing_guards
+retention_split_marked_rejects_published_splits() {
+  local out status
+  out=$(
+    export FAKE_CURL_BODY='{"splits":[{"split_state":"Published","split_id":"01ABC"}]}'
+    retention_split_marked "logs-retention-test" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'MarkedForDeletion' || return 1
+}
+
+retention_scenario_wires_the_marked_contract() {
+  grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
+  grep -q 'write_retention_index_config' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_index_create' "$ORCHESTRATOR" || return 1
+  grep -q 'wait_for 180 retention_split_marked' "$ORCHESTRATOR" || return 1
+  grep -q 'template_retention_period' "$ORCHESTRATOR" || return 1
+}
+
+check "retention_split_marked accepts the marked state" \
+  retention_split_marked_accepts_the_marked_state
+check "retention_split_marked rejects published splits" \
+  retention_split_marked_rejects_published_splits
+check "retention scenario wires the marked contract" \
+  retention_scenario_wires_the_marked_contract
 
 # ------------------------------------------ persistence behavior (I4/C1)
 
@@ -2076,12 +2073,17 @@ check "retention scenario wires the listing guards" \
 cat > "$FAKE_BIN/curl" << EOF
 #!/usr/bin/env bash
 printf 'curl %s\n' "\$*" >> "$CURL_LOG"
+default_body='{"num_rejected_docs": 0, "num_ingested_docs": 0}'
 has_o=0
 prev=""
 for a in "\$@"; do
-  if [ "\$prev" = "-o" ]; then printf '%s' "\${FAKE_CURL_BODY:-}" > "\$a"; has_o=1; fi
+  if [ "\$prev" = "-o" ]; then printf '%s' "\${FAKE_CURL_BODY:-\$default_body}" > "\$a"; has_o=1; fi
   prev="\$a"
 done
+if printf '%s\n' "\$*" | grep -q '/splits'; then
+  printf '%s' "{\\"splits\\":[{\\"split_state\\":\\"\${FAKE_QW_SPLIT_STATE:-MarkedForDeletion}\\"}]}"
+  exit \${FAKE_CURL_EXIT:-0}
+fi
 if printf '%s\n' "\$*" | grep -q '_msearch'; then
   reqfile=\$(printf '%s\n' "\$*" | sed -n 's|.*--data-binary @\([^ ]*\).*|\1|p')
   marker=\$(sed -n '2s/.*pod_name:\\(quickwit-e2e-[0-9]*-[0-9]*\\).*/\\1/p' "\$reqfile")

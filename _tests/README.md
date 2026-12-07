@@ -76,8 +76,10 @@ still searches in full. Self-contained via `ensure_base_install`.
 `build_and_load` runs `make podman-build` with a unique per-run
 `VERSION=e2e-<git short sha>-<epoch>` (overridable via the environment) and
 `DRYCC_REGISTRY=registry.drycc.cc`, so the built image reference matches
-the chart's default `imageRegistry`/`imageOrg`. `CODENAME` (default
-`trixie`, the CI build secret's current value) selects the base image tag.
+the chart's default `imageRegistry`/`imageOrg`. `CODENAME` selects the base
+image tag: it is injected by Woodpecker (from_secret `codename`) and must be
+exported in the caller's environment — the harness never defaults it, so a
+run without the CI secret fails loudly before building.
 It preloads four images via `kind load image-archive`: the built
 `quickwit:$VERSION`, `registry.drycc.cc/drycc/python-dev:latest` (the
 netcat init containers), and the two fixture images.
@@ -194,8 +196,9 @@ Environment:
 - `E2E_ONLY=<scenario>` — run one scenario (hyphenated name).
 - `VERSION` — quickwit image tag built and installed (default:
   `e2e-<git short sha>-<epoch>`, unique per run).
-- `CODENAME` — base image codename passed to `make podman-build`
-  (default: `trixie`).
+- `CODENAME` — base image codename passed to `make podman-build`.
+  REQUIRED, no default: injected by Woodpecker (`from_secret: codename`);
+  export it when running locally.
 - `RUSTFS_IMAGE` / `POSTGRES_IMAGE` — fixture images preloaded into kind
   (defaults: the digest-pinned references above; a tag-only override uses
   the exists-or-pull preload path).

@@ -190,7 +190,7 @@ persistence`
      `index_id_patterns` (`logs-*`), and the retention period from
      `.Values.logIndexRetention`.
 3. `ingest-search`
-   - `POST /api/v1/logs-e2e/ingest?commit=wait` with a small NDJSON batch
+   - `POST /api/v1/logs-e2e/ingest?commit=force` with a small NDJSON batch
      shaped to the template mapping (`log`, `timestamp`,
      `kubernetes.namespace_name`, `kubernetes.pod_name`, ...); the index
      auto-creates from the `logs` template (verified live; explicit index
@@ -213,12 +213,17 @@ persistence`
 
 5. `retention`
    - The chart template's retention (30 days, daily) is unobservable in CI
-     time. Create a dedicated index via the REST API with a short retention
-     period, ingest one doc, and bounded-wait for the janitor's retention
-     schedule to act.
-   - Assert the expired data is gone (index deleted or its splits removed —
-     exact quickwit 0.9.3 semantics verified live) and the `logs` template's
-     retention is untouched.
+     time. Create a dedicated S3-backed index via the REST API with a
+     1-minute retention and an every-minute evaluation schedule
+     (`0 * * * * *`, a 6-field cron the 0.9.3 parser accepts), ingest one
+     schema-matching doc, and bounded-wait (180s) for the janitor's
+     retention executor.
+   - The observable 0.9.3 enforcement is the janitor marking the expired
+     split `MarkedForDeletion` in the metastore (pinned via the splits
+     API); the physical S3 object is removed only after
+     `QW_SPLIT_DELETION_GRACE_PERIOD_SECS` (default 1920s = 32 minutes),
+     which is beyond a CI bound. The `logs` template's retention must be
+     untouched either way.
 6. `upgrade-idempotency`
    - `helm upgrade` with the same values (kept `imageTag`), letting the hook
      Job take its update branch (template exists → 200 → `PUT`).
@@ -271,8 +276,9 @@ These are my calls, open to correction:
 - **The hook Job is asserted through its effect** (template exists via API)
   because `hook-delete-policy: before-hook-creation,hook-succeeded` deletes
   it on success.
-- **Ingest uses `commit=wait`** so search assertions need no commit-timeout
-  sleep.
+- **Ingest uses `commit=force`** so search assertions need no commit-timeout
+  sleep. (0.9.3 rejects `commit=wait` with "Invalid query string" — verified
+  live; force answers after the commit.)
 - Publication gated on the E2E.
 
 ## 10. Left to the builder
@@ -281,9 +287,9 @@ These are my calls, open to correction:
   for linux/amd64 + linux/arm64) and confirm the `pg_isready` probe form.
 - Verify live against quickwit 0.9.3 and document in the harness comments:
   index auto-creation on ingest from the `logs` template (fallback: explicit
-  index creation), the `commit=wait` query parameter, the template/search API
-  paths as served by the indexer/searcher roles, and the janitor's default
-  retention schedule (bounds the `retention` wait).
+  index creation), the `commit=force` query parameter, the template/search API
+  paths as served by the indexer/searcher roles, and the janitor's retention
+  evaluation semantics. All verified live during implementation — see §13.
 - Pin the search assertion to the template's `default_search_fields` or an
   explicit field query — whichever 0.9.3 serves most deterministically.
 - Decide runner timeouts and artifact retention.
@@ -291,7 +297,7 @@ These are my calls, open to correction:
 
 ## 11. Risks
 
-- **Quickwit 0.9.3 API subtleties** (auto-create-on-ingest, `commit=wait`):
+- **Quickwit 0.9.3 API subtleties** (auto-create-on-ingest, `commit=force`):
   both verified in the `ingest-search` implementation itself; the explicit
   index-creation fallback removes the main deadlock risk.
 - **Janitor timing**: the retention schedule default may make the `retention`

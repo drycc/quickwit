@@ -13,7 +13,7 @@
 #   VERSION                quickwit image tag built and installed
 #                          (default: e2e-<git short sha>-<epoch>)
 #   CODENAME               base image codename for make podman-build
-#                          (default: trixie)
+#                          (REQUIRED: injected by Woodpecker, no default)
 #   RUSTFS_IMAGE           digest-pinned RustFS storage fixture image
 #                          preloaded into kind (see _tests/README.md)
 #   POSTGRES_IMAGE         digest-pinned postgres:18 metastore fixture image
@@ -94,9 +94,10 @@ EOF
 #                    shaped response carrying the batch in _source.
 #   persistence      replace every quickwit pod and prove the hit set is
 #                    unchanged (metadata from PostgreSQL, splits from RustFS).
-#   retention        (extended) create an index with a 1-minute retention,
-#                    and prove the janitor removes the expired data while the
-#                    `logs` template retention is untouched.
+#   retention        (extended) create an index with a 1-minute retention
+#                    and an every-minute evaluation schedule, and prove the
+#                    janitor marks the expired split MarkedForDeletion while
+#                    the `logs` template retention is untouched.
 #   upgrade-idempotency
 #                    (extended) re-run helm upgrade with the same values, let
 #                    the hook Job take its update branch, and prove the
@@ -167,7 +168,8 @@ scenario_ingest_search() {
   hits=$(qw_search "$E2E_TEST_INDEX" "kubernetes.pod_name:$E2E_MARKER_POD") \
     || fail "search on $E2E_TEST_INDEX failed"
   assert_hits_match "$hits" "$INGESTED_DOCS_FILE" "$E2E_MARKER_POD" \
-    || fail "search results do not match the ingested batch"
+    || { printf 'search response: %s\n' "$hits" >&2 \
+        ; fail "search results do not match the ingested batch"; }
 
   log "assert split objects exist in the storage bucket"
   quickwit_path_exists indexes \
@@ -275,48 +277,28 @@ scenario_retention() {
   local config="$E2E_TMP/retention-index.json"
   write_retention_index_config "$config" "$index_id"
   log "create $index_id with a 1-minute retention"
-  # Capture the bucket's indexes/ listing before the create: the janitor's
-  # work is proven by the listing returning to exactly this set (0.9.3
-  # metadata carries no uid, so there is no per-index prefix to poll).
-  quickwit_path_listing indexes > "$E2E_TMP/indexes-before" \
-    || fail "could not list storage:quickwit/indexes"
   qw_index_create "$index_id" "$config" || fail "index creation failed"
 
   log "ingest one doc (commit=force)"
   local ndjson="$E2E_TMP/retention-doc.ndjson"
-  printf '{"log":"e2e retention line %s","timestamp":%s,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-retention-%s","docker_id":"docker-r-1","container_name":"e2e"}}\n' \
-    "$E2E_DOC_MARKER" "$(date +%s)" "$E2E_DOC_MARKER" > "$ndjson"
+  # The doc must match the retention index's strict schema exactly (log +
+  # timestamp): a field the mapping does not declare is silently REJECTED
+  # while the ingest still answers 200 (verified live).
+  printf '{"log":"e2e retention line %s","timestamp":%s}\n' \
+    "$E2E_DOC_MARKER" "$(date +%s)" > "$ndjson"
   qw_ingest "$index_id" "$ndjson" || fail "retention doc ingest failed"
 
-  log "assert the batch actually landed in the bucket before waiting"
-  # commit=force commits the split metadata, but the split UPLOAD to the
-  # bucket is asynchronous — bounded-wait for it instead of asserting
-  # immediately.
-  if ! wait_for 120 retention_index_uploaded "$E2E_TMP/indexes-before"; then
-    local upload_status=0
-    retention_index_uploaded "$E2E_TMP/indexes-before" || upload_status=$?
-    if [ "$upload_status" -eq 2 ]; then
-      fail "could not list storage:quickwit/indexes after the ingest"
-    elif [ "$upload_status" -eq 1 ]; then
-      fail "the retention index added no split objects to the bucket"
-    fi
-  fi
-
-  log "wait for the janitor to enforce the retention (bounded 180s)"
-  if ! wait_for 180 retention_enforced "$index_id" "$E2E_TMP/indexes-before"; then
-    # Weaker contract fallback (0.9.3 semantics may change with a quickwit
-    # bump): the index metadata lingers but the expired split objects are
-    # gone — the bucket listing is back to the pre-create set. A failed
-    # observation is never treated as held. Record which contract ran.
-    local weak_status=0
-    retention_weak_held "$E2E_TMP/indexes-before" || weak_status=$?
-    if [ "$weak_status" -eq 0 ]; then
-      warn "index metadata still present after 180s; the weaker contract held (splits gone)"
-    elif [ "$weak_status" -eq 2 ]; then
-      fail "could not list storage:quickwit/indexes after the wait"
-    else
-      fail "expired data still present after 180s (janitor did not enforce the retention)"
-    fi
+  log "wait for the janitor to mark the expired split (bounded 180s)"
+  # quickwit 0.9.3: the janitor's retention executor evaluates the index per
+  # its retention schedule and MARKS expired splits MarkedForDeletion in the
+  # metastore; the physical S3 object is removed only after the deletion
+  # grace period (QW_SPLIT_DELETION_GRACE_PERIOD_SECS, default 1920s =
+  # 32 minutes — verified live), which is beyond a CI bound. The marked
+  # state IS the enforcement this scenario pins. The every-minute schedule
+  # (`0 * * * * *`, a 6-field cron the 0.9.3 parser accepts) bounds the
+  # marking within ~60s of the split's publish.
+  if ! wait_for 180 retention_split_marked "$index_id"; then
+    fail "no expired split was marked for deletion after 180s (janitor did not enforce the retention)"
   fi
 
   log "assert the logs template retention is untouched"
