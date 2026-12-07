@@ -2053,6 +2053,7 @@ retention_scenario_wires_the_marked_contract() {
   grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
   grep -q 'write_retention_index_config' "$ORCHESTRATOR" || return 1
   grep -q 'qw_index_create' "$ORCHESTRATOR" || return 1
+  grep -q 'rollout restart deployment/drycc-quickwit-janitor' "$ORCHESTRATOR" || return 1
   grep -q 'wait_for 180 retention_split_marked' "$ORCHESTRATOR" || return 1
   grep -q 'template_retention_period' "$ORCHESTRATOR" || return 1
 }

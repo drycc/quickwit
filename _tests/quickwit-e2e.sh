@@ -290,6 +290,16 @@ scenario_retention() {
     "$E2E_DOC_MARKER" "$(date +%s)" > "$ndjson"
   qw_ingest "$index_id" "$ndjson" || fail "retention doc ingest failed"
 
+  log "restart the janitor so its retention executor loads the new index"
+  # quickwit 0.9.3: the retention executor loads its index list at janitor
+  # STARTUP (verified live — "loaded 0 indexes" on a fresh cluster, and no
+  # rescan after indexes are created later). Restarting the janitor makes
+  # the executor load the index and schedule its every-minute evaluation.
+  kubectl -n "$QUICKWIT_NAMESPACE" rollout restart deployment/drycc-quickwit-janitor
+  kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-quickwit-janitor --timeout=120s
+  kubectl -n "$QUICKWIT_NAMESPACE" wait --for=condition=Ready \
+    pod -l component=drycc-quickwit-janitor --timeout=120s > /dev/null
+
   log "wait for the janitor to mark the expired split (bounded 180s)"
   # quickwit 0.9.3: the janitor's retention executor evaluates the index per
   # its retention schedule and MARKS expired splits MarkedForDeletion in the
