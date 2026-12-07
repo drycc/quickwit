@@ -600,7 +600,7 @@ write_retention_index_config() {
     "mode": "strict",
     "field_mappings": [
       {"name": "log", "type": "text", "tokenizer": "default"},
-      {"name": "timestamp", "type": "datetime", "input_formats": ["unix_timestamp"], "output_format": "unix_timestamp_secs", "stored": true}
+      {"name": "timestamp", "type": "datetime", "input_formats": ["unix_timestamp"], "output_format": "unix_timestamp_secs", "stored": true, "fast": true}
     ],
     "timestamp_field": "timestamp"
   },
@@ -637,31 +637,26 @@ qw_index_status() {
     "$INDEXER_FORWARD_URL/api/v1/indexes/$1"
 }
 
-# qw_index_uid <index-id>: print the index uid from its metadata, so the
-# split objects can be scoped to indexes/<uid> in the RustFS listing (the
-# indexes/ root also holds every other index created this run).
-qw_index_uid() {
-  local body
-  body=$(curl -sS --max-time 10 "$INDEXER_FORWARD_URL/api/v1/indexes/$1") || return 1
-  printf '%s' "$body" | python3 -c '
-import json, sys
-meta = json.load(sys.stdin)
-uid = meta.get("uid") or ""
-if not uid:
-    sys.exit("index metadata carries no uid")
-sys.stdout.write(uid)
-'
+# quickwit_path_listing <prefix>: sorted listing under the prefix, for
+# before/after comparison across the janitor cycle (Registry precedent).
+quickwit_path_listing() {
+  local listing
+  listing=$(quickwit_pod_exec indexer /opt/drycc/rclone/bin/rclone lsf "storage:quickwit/$1") \
+    || return 1
+  printf '%s\n' "$listing" | sort
 }
 
-# retention_enforced <index-id> <uid>: the janitor's work is only provable
-# when BOTH are true — the index metadata is gone (404) and its split
-# objects are gone from the bucket. Polling on any weaker signal (200 with
-# no hits, a lingering empty index) would pass on partial cleanup.
+# retention_enforced <index-id> <before-listing-file>: the janitor's work is
+# only provable when BOTH are true — the index metadata is gone (404) and
+# the bucket's indexes/ listing is byte-identical to the pre-create capture,
+# so the expired index's split objects are gone and nothing new remains.
+# (0.9.3 metadata carries no uid field — verified live — so the split set
+# is scoped by listing diff instead of a per-uid prefix.)
 retention_enforced() {
   [ "$(qw_index_status "$1")" = "404" ] || return 1
-  if quickwit_path_exists "indexes/$2"; then
-    return 1
-  fi
+  local now
+  now=$(quickwit_path_listing indexes) || return 1
+  [ "$now" = "$(cat "$2")" ]
 }
 
 # template_retention_period: print the stored logs template's retention

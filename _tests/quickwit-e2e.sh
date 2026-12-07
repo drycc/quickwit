@@ -276,31 +276,29 @@ scenario_retention() {
   local config="$E2E_TMP/retention-index.json"
   write_retention_index_config "$config" "$index_id"
   log "create $index_id with a 1-second retention"
+  # Capture the bucket's indexes/ listing before the create: the janitor's
+  # work is proven by the listing returning to exactly this set (0.9.3
+  # metadata carries no uid, so there is no per-index prefix to poll).
+  quickwit_path_listing indexes > "$E2E_TMP/indexes-before" \
+    || fail "could not list storage:quickwit/indexes"
   qw_index_create "$index_id" "$config" || fail "index creation failed"
 
-  local uid
-  uid=$(qw_index_uid "$index_id") || fail "could not read the index uid"
-  log "index uid: $uid"
-
+  log "ingest one doc (commit=force)"
   local ndjson="$E2E_TMP/retention-doc.ndjson"
   printf '{"log":"e2e retention line %s","timestamp":%s,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-retention-%s","docker_id":"docker-r-1","container_name":"e2e"}}\n' \
     "$E2E_DOC_MARKER" "$(date +%s)" "$E2E_DOC_MARKER" > "$ndjson"
   qw_ingest "$index_id" "$ndjson" || fail "retention doc ingest failed"
 
   log "wait for the janitor to enforce the retention (bounded 180s)"
-  if ! wait_for 180 retention_enforced "$index_id" "$uid"; then
+  if ! wait_for 180 retention_enforced "$index_id" "$E2E_TMP/indexes-before"; then
     # Weaker contract fallback (0.9.3 semantics may change with a quickwit
-    # bump): the index metadata lingers but the expired splits are gone and
-    # the search answers empty. Record which contract ran in the output.
-    warn "index metadata still present after 180s; asserting the weaker contract"
-    if quickwit_path_exists "indexes/$uid"; then
-      fail "expired splits still present after 180s (janitor did not enforce the retention)"
-    fi
-    local hits
-    hits=$(qw_search "$index_id" "*") \
-      || log "search on the removed index answers non-200 (metadata gone)"
-    if [ -n "$hits" ] && printf '%s' "$hits" | grep -q '"num_hits": *0'; then
-      log "weaker contract satisfied: splits gone, zero hits"
+    # bump): the index metadata lingers but the expired split objects are
+    # gone — the bucket listing is back to the pre-create set. Record which
+    # contract ran in the output.
+    if [ "$(quickwit_path_listing indexes)" = "$(cat "$E2E_TMP/indexes-before")" ]; then
+      warn "index metadata still present after 180s; the weaker contract held (splits gone)"
+    else
+      fail "expired data still present after 180s (janitor did not enforce the retention)"
     fi
   fi
 

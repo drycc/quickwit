@@ -925,6 +925,7 @@ case "\$*" in
   *"api/v1/templates/logs"*) printf '%s\n' "\${FAKE_QW_TEMPLATE_STATUS:-200}" ;;
   *"pg_tables"*) printf '%s\n' "\${FAKE_QW_TABLES:-7}" ;;
   *"rclone lsd storage:quickwit"*) [ "\${FAKE_QW_BUCKET:-1}" = "1" ] || exit 1 ;;
+  *"rclone lsf storage:quickwit/indexes"*) printf '%s' "\${FAKE_QW_INDEXES_LISTING:-}" ;;
   *"rclone lsf storage:quickwit"*) printf '%s' "\${FAKE_QW_RCLONE_LSF:-}" ;;
   *"printenv POSTGRES_USER"*) printf 'e2e-quickwit\n' ;;
   *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-registry.drycc.cc/drycc/quickwit:e2e-existing}" ;;
@@ -1330,11 +1331,11 @@ qw_template_get_fetches_from_the_indexer() {
 
 quickwit_path_exists_requires_a_listing() {
   (
-    export FAKE_QW_RCLONE_LSF="indexes/abc/"
+    export FAKE_QW_INDEXES_LISTING="indexes/abc/"
     quickwit_path_exists indexes
   ) || return 1
   if (
-    export FAKE_QW_RCLONE_LSF=""
+    export FAKE_QW_INDEXES_LISTING=""
     quickwit_path_exists indexes
   ); then
     return 1
@@ -1494,6 +1495,9 @@ write_retention_index_config_pins_short_retention() {
   grep -q '"period": *"1 second"' "$file" || return 1
   grep -q '"timestamp_field": *"timestamp"' "$file" || return 1
   grep -q '"input_formats": *\["unix_timestamp"\]' "$file" || return 1
+  # Retention prunes by timestamp range, which requires a fast field
+  # (verified live: "timestamp field `timestamp` should be a fast field").
+  grep -q '"stored": true, "fast": true' "$file" || return 1
   # 0.9 rejects indexing_settings.timestamp_field (verified live: unknown
   # field) — the timestamp field lives on the doc_mapping only.
   if grep -q 'indexing_settings' "$file"; then
@@ -1519,23 +1523,30 @@ qw_index_uid_prints_the_uid() {
   [ "$out" = "018f3a2b" ]
 }
 
-retention_enforced_requires_404_and_empty_listing() {
+retention_enforced_requires_404_and_the_pre_create_listing() {
+  local before="$E2E_TMP/before-listing"
+  printf 'indexes/018f3a2b/\nindexes/0199zzzz/\n' | sort > "$before"
   if (
     export FAKE_CURL_CODE=200
-    export FAKE_QW_RCLONE_LSF="indexes/018f3a2b/"
-    retention_enforced "logs-retention-test" "018f3a2b"
+    export FAKE_QW_INDEXES_LISTING="indexes/018f3a2b/
+indexes/0199zzzz/
+indexes/0177new/"
+    retention_enforced "logs-retention-test" "$before"
   ); then
     return 1
   fi
   (
     export FAKE_CURL_CODE=404
-    export FAKE_QW_RCLONE_LSF="indexes/018f3a2b/"
-    retention_enforced "logs-retention-test" "018f3a2b"
+    export FAKE_QW_INDEXES_LISTING="indexes/018f3a2b/
+indexes/0199zzzz/
+indexes/0177new/"
+    retention_enforced "logs-retention-test" "$before"
   ) && return 1
   (
     export FAKE_CURL_CODE=404
-    export FAKE_QW_RCLONE_LSF=""
-    retention_enforced "logs-retention-test" "018f3a2b"
+    export FAKE_QW_INDEXES_LISTING="indexes/018f3a2b/
+indexes/0199zzzz/"
+    retention_enforced "logs-retention-test" "$before"
   )
 }
 
@@ -1562,9 +1573,8 @@ check "qw_index_create rejects a non-200 create" qw_index_create_rejects_non_200
 check "write_retention_index_config pins the 1-second retention" \
   write_retention_index_config_pins_short_retention
 check "qw_index_status prints the HTTP code" qw_index_status_prints_the_code
-check "qw_index_uid prints the index uid" qw_index_uid_prints_the_uid
-check "retention_enforced requires 404 AND an empty listing" \
-  retention_enforced_requires_404_and_empty_listing
+check "retention_enforced requires 404 AND the pre-create listing" \
+  retention_enforced_requires_404_and_the_pre_create_listing
 check "template_retention_period prints the retention period" \
   template_retention_period_prints_the_period
 check "retention scenario wires the full path" retention_scenario_wires_the_full_path
