@@ -818,6 +818,62 @@ check "install_database_fixture preloads, applies, waits rollout and pg_isready"
 check "postgres.yaml wires the chart's database-creds contract" \
   postgres_yaml_wires_the_chart_contract
 
+# ------------------------------------------------- rustfs fixture (Task 3)
+
+install_storage_fixture_wires_the_full_path() {
+  : > "$KUBECTL_LOG"
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-store
+    install_storage_fixture
+  ) || return 1
+  grep -q "^podman pull $RUSTFS_IMAGE\$" "$PODMAN_LOG" || return 1
+  grep -q '^kubectl create namespace drycc-quickwit --dry-run=client' "$KUBECTL_LOG" || return 1
+  grep -q "^kubectl apply -f $REPO_ROOT/_tests/rustfs.yaml\$" "$KUBECTL_LOG" || return 1
+  grep -q '^kubectl -n drycc-quickwit rollout status deployment/drycc-storage --timeout=300s$' "$KUBECTL_LOG" || return 1
+}
+
+rustfs_yaml_wires_the_chart_contract() {
+  local yaml="$REPO_ROOT/_tests/rustfs.yaml"
+  [ -f "$yaml" ] || return 1
+  # Fixed fixture credentials under the exact keys the chart helper reads.
+  grep -q 'name: storage-creds' "$yaml" || return 1
+  grep -q 'accesskey: e2e-access-key' "$yaml" || return 1
+  grep -q 'secretkey: e2e-storage-secret-key-0123456789' "$yaml" || return 1
+  # The container reads the same Secret keys, so served credentials can
+  # never drift from chart consumption.
+  grep -q 'name: RUSTFS_ACCESS_KEY' "$yaml" || return 1
+  grep -A4 'name: RUSTFS_ACCESS_KEY' "$yaml" | grep -q 'name: storage-creds' || return 1
+  grep -A4 'name: RUSTFS_ACCESS_KEY' "$yaml" | grep -q 'key: accesskey' || return 1
+  grep -q 'name: RUSTFS_SECRET_KEY' "$yaml" || return 1
+  grep -A4 'name: RUSTFS_SECRET_KEY' "$yaml" | grep -q 'key: secretkey' || return 1
+  # The image log directory default is not writable for the fixture user.
+  grep -A1 'name: RUSTFS_OBS_LOG_DIRECTORY' "$yaml" | grep -q 'value: ""' || return 1
+  # Tag-only reference (podman save rewrites digests); pinned in the harness.
+  grep -q 'image: docker.io/rustfs/rustfs:1.0.7$' "$yaml" || return 1
+  grep -q 'imagePullPolicy: IfNotPresent' "$yaml" || return 1
+  # Readiness probe on the S3 endpoint.
+  grep -A2 'readinessProbe' "$yaml" | grep -q 'httpGet' || return 1
+  grep -q 'path: /health/ready' "$yaml" || return 1
+  # Disposable storage.
+  grep -q 'emptyDir: {}' "$yaml" || return 1
+  # Namespace and Service contract.
+  grep -q 'namespace: drycc-quickwit' "$yaml" || return 1
+  grep -q 'name: drycc-storage' "$yaml" || return 1
+  grep -q 'port: 9000' "$yaml" || return 1
+  # No bucket creation anywhere: init-quickwit creates the bucket, and the
+  # install scenario asserts exactly that. Comment lines are excluded — the
+  # guard targets manifest content, not prose.
+  if grep -v '^[[:space:]]*#' "$yaml" | grep -qi 'mkdir\|rclone\|aws\|bucket'; then
+    return 1
+  fi
+}
+
+check "install_storage_fixture preloads, applies, waits rollout" \
+  install_storage_fixture_wires_the_full_path
+check "rustfs.yaml wires the chart's storage-creds contract without bucket creation" \
+  rustfs_yaml_wires_the_chart_contract
+
 # --------------------------------------------------------------------- summary
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAILED"

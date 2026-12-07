@@ -1,0 +1,102 @@
+# RustFS S3 fixture for the quickwit E2E suite, in the fixed drycc-quickwit
+# namespace. It stands in for the Storage component's RustFS backend and
+# wires exactly what the chart's default on-cluster storage mode reads:
+# Service/drycc-storage:9000 (the chart helper hardcodes
+# http://drycc-storage:9000) and Secret/storage-creds with
+# accesskey/secretkey. The quickwit bucket is NOT pre-created here:
+# init-quickwit creates it at startup and the install scenario asserts that.
+#
+# Image pinned by digest in the harness (RUSTFS_IMAGE in e2e_lib.sh):
+#   docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+# The Deployment references the tag only because podman save rewrites the
+# manifest; install_storage_fixture pulls the digest-pinned reference and
+# re-tags before loading (Registry/Database E2E precedent). MinIO's former
+# public repositories no longer allow anonymous manifest reads; RustFS
+# provides the required S3 core API.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: storage-creds
+  namespace: drycc-quickwit
+type: Opaque
+stringData:
+  accesskey: e2e-access-key
+  secretkey: e2e-storage-secret-key-0123456789
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drycc-storage
+  namespace: drycc-quickwit
+  labels:
+    app: drycc-storage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: drycc-storage
+  template:
+    metadata:
+      labels:
+        app: drycc-storage
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+      - name: rustfs
+        image: docker.io/rustfs/rustfs:1.0.7
+        imagePullPolicy: IfNotPresent
+        args:
+        - server
+        - /data
+        - --address=:9000
+        ports:
+        - containerPort: 9000
+          name: s3
+        env:
+        - name: RUSTFS_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: storage-creds
+              key: accesskey
+        - name: RUSTFS_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: storage-creds
+              key: secretkey
+        - name: RUSTFS_VOLUMES
+          value: /data
+        # The image defaults to /logs, which is not writable for the
+        # fixture user; disable file logging (Registry/Database precedent).
+        - name: RUSTFS_OBS_LOG_DIRECTORY
+          value: ""
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 9000
+          periodSeconds: 2
+          timeoutSeconds: 2
+          failureThreshold: 30
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      # Disposable per-run storage; nothing survives the cluster.
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: drycc-storage
+  namespace: drycc-quickwit
+spec:
+  selector:
+    app: drycc-storage
+  ports:
+  - port: 9000
+    targetPort: 9000
+    name: s3

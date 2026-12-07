@@ -32,6 +32,16 @@ POSTGRES_IMAGE=${POSTGRES_IMAGE:-docker.io/library/postgres:18@sha256:64c8b0d31e
 # shellcheck disable=SC2034  # consumed by build_and_load
 PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest
 
+# RustFS object-storage fixture image, pinned by digest (Database/Registry
+# E2E precedent): MinIO's former public repositories no longer allow
+# anonymous manifest reads, and RustFS provides the S3 core API quickwit's
+# storage config needs. The digest was verified against the upstream
+# manifest list (linux/amd64 + linux/arm64). The Deployment references the
+# tag only: podman save rewrites the manifest, so a digest-pinned reference
+# can never resolve from a preloaded archive. kind_load_image pulls the
+# digest-pinned reference (content verification) and re-tags before saving.
+RUSTFS_IMAGE=${RUSTFS_IMAGE:-docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c}
+
 log() { printf '\033[32m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN: %s\033[0m\n' "$*" >&2; }
 fail() {
@@ -238,6 +248,22 @@ wait_database_ready() {
   wait_for 120 kubectl -n "$QUICKWIT_NAMESPACE" exec deploy/drycc-database -- \
     pg_isready -U e2e-quickwit -d quickwit \
     || fail "postgres fixture never became ready (pg_isready)"
+}
+
+# install_storage_fixture: the RustFS S3 backend the chart's default
+# on-cluster storage mode expects. The chart helper hardcodes
+# DRYCC_STORAGE_ENDPOINT=http://drycc-storage:9000 and reads the
+# storage-creds Secret (accesskey/secretkey), so the fixture Service and
+# Secret names are fixed by the chart, not by this harness. The quickwit
+# bucket is NOT pre-created here: init-quickwit creates it at startup and
+# the install scenario asserts that.
+install_storage_fixture() {
+  log "install RustFS storage fixture into $QUICKWIT_NAMESPACE"
+  kind_load_image "$RUSTFS_IMAGE"
+  kubectl create namespace "$QUICKWIT_NAMESPACE" --dry-run=client -o yaml \
+    | kubectl apply -f -
+  kubectl apply -f "$REPO_ROOT/_tests/rustfs.yaml"
+  kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-storage --timeout=300s
 }
 
 # prepare_environment: cluster preflight only. The fixtures and chart install
