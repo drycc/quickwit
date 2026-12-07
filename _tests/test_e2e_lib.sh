@@ -558,19 +558,24 @@ check "fail prints FAIL, dumps diagnostics, exits 1" fail_dumps_and_exits_1
 orchestrator_list_core() {
   local out
   out=$(PROFILE=core bash "$ORCHESTRATOR" --list) || return 1
-  [ "$(printf '%s\n' "$out" | wc -l)" -eq 4 ] || return 1
+  [ "$(printf '%s\n' "$out" | wc -l)" -eq 6 ] || return 1
   [ "$(printf '%s\n' "$out")" = "install
 template
 ingest-search
+fluent-bit
+grafana
 persistence" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(PROFILE=extended bash "$ORCHESTRATOR" --list) || return 1
+  [ "$(printf '%s\n' "$out" | wc -l)" -eq 8 ] || return 1
   [ "$(printf '%s\n' "$out")" = "install
 template
 ingest-search
+fluent-bit
+grafana
 persistence
 retention
 upgrade-idempotency" ]
@@ -684,12 +689,36 @@ kind_load_image_digest_pull_retags_and_loads() {
     kind_load_image "$POSTGRES_IMAGE"
   ) || return 1
   local tagged=${POSTGRES_IMAGE%%@*}
-  # A digest-pinned reference is always pulled (content verification) and
-  # re-tagged so the archive carries the tag the manifests reference.
+  # A digest-pinned reference is pulled (content verification) or falls back
+  # to the local digest-pinned content, then re-tagged so the archive
+  # carries the tag the manifests reference.
   grep -q "^podman pull $POSTGRES_IMAGE\$" "$PODMAN_LOG" || return 1
   grep -q "^podman tag $POSTGRES_IMAGE $tagged\$" "$PODMAN_LOG" || return 1
   grep -q "^podman save --format docker-archive -o .*$tagged" "$PODMAN_LOG" || return 1
   grep -q "^kind load image-archive .* --name drycc-quickwit-e2e-load\$" "$KIND_LOG" || return 1
+}
+
+kind_load_image_digest_pull_failure_uses_local_content() {
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-load
+    export FAKE_PODMAN_PULL_FAIL=1
+    export FAKE_PODMAN_HAS_IMAGE=1
+    kind_load_image "$POSTGRES_IMAGE"
+  ) || return 1
+  # The fallback re-tags and saves the local digest-pinned content anyway.
+  grep -q "^podman tag $POSTGRES_IMAGE ${POSTGRES_IMAGE%%@*}\$" "$PODMAN_LOG" || return 1
+}
+
+kind_load_image_digest_pull_failure_fails_without_local_content() {
+  if (
+    export CLUSTER=drycc-quickwit-e2e-load
+    export FAKE_PODMAN_PULL_FAIL=1
+    export FAKE_PODMAN_HAS_IMAGE=0
+    kind_load_image "$POSTGRES_IMAGE"
+  ); then
+    return 1
+  fi
 }
 
 kind_load_image_tag_only_exists_or_pull() {
@@ -740,6 +769,10 @@ check "kind_load_retry succeeds on the first attempt" \
   kind_load_retry_succeeds_first_try
 check "kind_load_image pulls digest refs, re-tags, saves, and loads" \
   kind_load_image_digest_pull_retags_and_loads
+check "kind_load_image falls back to local digest content when the pull fails" \
+  kind_load_image_digest_pull_failure_uses_local_content
+check "kind_load_image fails when the pull fails and no local content exists" \
+  kind_load_image_digest_pull_failure_fails_without_local_content
 check "kind_load_image skips the pull for a locally present tag-only ref" \
   kind_load_image_tag_only_exists_or_pull
 check "kind_load_image pulls an absent tag-only ref" \
@@ -1425,6 +1458,257 @@ persistence_scenario_wires_the_replacement_contract() {
 
 check "persistence scenario wires the pod-replacement contract" \
   persistence_scenario_wires_the_replacement_contract
+
+# ------------------------------------------------ retention scenario (Task 7)
+
+qw_index_create_posts_the_config() {
+  : > "$CURL_LOG"
+  printf '{"version":"0.9"}' > "$E2E_TMP/idx.json"
+  (
+    export FAKE_CURL_CODE=200
+    qw_index_create "logs-retention-test" "$E2E_TMP/idx.json"
+  ) || return 1
+  grep -q -- '-X POST' "$CURL_LOG" || return 1
+  grep -q -- "--data-binary @$E2E_TMP/idx.json" "$CURL_LOG" || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/indexes$' "$CURL_LOG" || return 1
+}
+
+qw_index_create_rejects_non_200() {
+  : > "$CURL_LOG"
+  local status out
+  printf '{"version":"0.9"}' > "$E2E_TMP/idx.json"
+  out=$(
+    export FAKE_CURL_CODE=400
+    qw_index_create "logs-retention-test" "$E2E_TMP/idx.json" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q '400' || return 1
+  grep -q '/api/v1/indexes' "$CURL_LOG" || return 1
+}
+
+write_retention_index_config_pins_short_retention() {
+  local file="$E2E_TMP/retention-cfg.json"
+  write_retention_index_config "$file" "logs-retention-test"
+  grep -q '"index_id": *"logs-retention-test"' "$file" || return 1
+  grep -q '"period": *"1 second"' "$file" || return 1
+  grep -q '"timestamp_field": *"timestamp"' "$file" || return 1
+  grep -q '"input_formats": *\["unix_timestamp"\]' "$file" || return 1
+  # 0.9 rejects indexing_settings.timestamp_field (verified live: unknown
+  # field) — the timestamp field lives on the doc_mapping only.
+  if grep -q 'indexing_settings' "$file"; then
+    return 1
+  fi
+}
+
+qw_index_status_prints_the_code() {
+  local out
+  out=$(
+    export FAKE_CURL_CODE=404
+    qw_index_status "logs-retention-test"
+  )
+  [ "$out" = "404" ]
+}
+
+qw_index_uid_prints_the_uid() {
+  local out
+  out=$(
+    export FAKE_CURL_BODY='{"index_id":"logs-retention-test","uid":"018f3a2b"}'
+    qw_index_uid "logs-retention-test"
+  )
+  [ "$out" = "018f3a2b" ]
+}
+
+retention_enforced_requires_404_and_empty_listing() {
+  if (
+    export FAKE_CURL_CODE=200
+    export FAKE_QW_RCLONE_LSF="indexes/018f3a2b/"
+    retention_enforced "logs-retention-test" "018f3a2b"
+  ); then
+    return 1
+  fi
+  (
+    export FAKE_CURL_CODE=404
+    export FAKE_QW_RCLONE_LSF="indexes/018f3a2b/"
+    retention_enforced "logs-retention-test" "018f3a2b"
+  ) && return 1
+  (
+    export FAKE_CURL_CODE=404
+    export FAKE_QW_RCLONE_LSF=""
+    retention_enforced "logs-retention-test" "018f3a2b"
+  )
+}
+
+template_retention_period_prints_the_period() {
+  local out
+  out=$(
+    export FAKE_CURL_BODY='{"template_id":"logs","retention":{"period":"30 days","schedule":"daily"}}'
+    template_retention_period
+  )
+  [ "$out" = "30 days" ]
+}
+
+retention_scenario_wires_the_full_path() {
+  grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
+  grep -q 'write_retention_index_config' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_index_create' "$ORCHESTRATOR" || return 1
+  grep -q 'wait_for 180 retention_enforced' "$ORCHESTRATOR" || return 1
+  grep -q 'template_retention_period' "$ORCHESTRATOR" || return 1
+}
+
+check "qw_index_create POSTs the config to the indexer" \
+  qw_index_create_posts_the_config
+check "qw_index_create rejects a non-200 create" qw_index_create_rejects_non_200
+check "write_retention_index_config pins the 1-second retention" \
+  write_retention_index_config_pins_short_retention
+check "qw_index_status prints the HTTP code" qw_index_status_prints_the_code
+check "qw_index_uid prints the index uid" qw_index_uid_prints_the_uid
+check "retention_enforced requires 404 AND an empty listing" \
+  retention_enforced_requires_404_and_empty_listing
+check "template_retention_period prints the retention period" \
+  template_retention_period_prints_the_period
+check "retention scenario wires the full path" retention_scenario_wires_the_full_path
+
+# ------------------------------------- fluent-bit/grafana scenarios (Task 7b)
+
+# Extend the fake gzip by shelling out: qw_ingest_gzip gzips with real gzip.
+# No fake needed for gzip itself.
+
+qw_ingest_gzip_posts_the_gzipped_batch() {
+  : > "$CURL_LOG"
+  printf '{"log":"x"}\n' > "$E2E_TMP/fb.ndjson"
+  (
+    export FAKE_CURL_CODE=200
+    qw_ingest_gzip "logs-e2e" "$E2E_TMP/fb.ndjson"
+  ) || return 1
+  grep -q 'Content-Encoding: gzip' "$CURL_LOG" || return 1
+  grep -q 'Content-Type: application/json' "$CURL_LOG" || return 1
+  grep -q -- '--data-binary @' "$CURL_LOG" || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/logs-e2e/ingest?commit=force$' "$CURL_LOG" || return 1
+}
+
+qw_ingest_gzip_rejects_non_200() {
+  : > "$CURL_LOG"
+  local status out
+  printf '{"log":"x"}\n' > "$E2E_TMP/fb.ndjson"
+  out=$(
+    export FAKE_CURL_CODE=503
+    qw_ingest_gzip "logs-e2e" "$E2E_TMP/fb.ndjson" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q '503' || return 1
+  grep -q 'ingest?commit=force' "$CURL_LOG" || return 1
+}
+
+write_fluentbit_docs_uses_the_production_shape() {
+  local file="$E2E_TMP/fb-docs.ndjson"
+  write_fluentbit_docs "$file" 3
+  [ "$(wc -l < "$file")" -eq 3 ] || return 1
+  # Production naming: the fluent-bit output index is logs-<namespace_name>.
+  # The docs carry the run marker so assertions stay isolated across runs.
+  E2E_MARKER_POD="$E2E_MARKER_POD" python3 - "$file" << 'PY'
+import json, os, sys
+docs = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+marker = os.environ["E2E_MARKER_POD"]
+assert len(docs) == 3, docs
+for doc in docs:
+    assert doc["kubernetes"]["namespace_name"] == "e2e"
+    assert doc["kubernetes"]["pod_name"] == marker
+    assert doc["kubernetes"]["container_name"] == "e2e"
+    assert isinstance(doc["timestamp"], int)
+    assert doc["log"]
+PY
+}
+
+qw_msearch_posts_to_the_searcher_es_endpoint() {
+  : > "$CURL_LOG"
+  printf '{"index":["logs-e2e"]}\n{"query":{}}\n' > "$E2E_TMP/msearch.ndjson"
+  local out
+  out=$(
+    export FAKE_CURL_BODY='{"responses":[]}'
+    qw_msearch "$E2E_TMP/msearch.ndjson"
+  ) || return 1
+  [ "$out" = '{"responses":[]}' ] || return 1
+  grep -q 'http://127.0.0.1:17281/api/v1/_elastic/_msearch$' "$CURL_LOG" || return 1
+  grep -q -- '--data-binary @' "$CURL_LOG" || return 1
+}
+
+write_msearch_request_uses_the_grafana_shape() {
+  local file="$E2E_TMP/msearch-req.ndjson"
+  write_msearch_request "$file" "logs-e2e" "kubernetes.pod_name:quickwit-e2e-m"
+  # NDJSON header line carries the concrete index ids; body carries the
+  # query_string query grafana sends.
+  head -1 "$file" | python3 -c '
+import json, sys
+header = json.loads(sys.stdin.readline())
+assert header["index"] == ["logs-e2e"], header
+' || return 1
+  sed -n 2p "$file" | python3 -c '
+import json, sys
+body = json.loads(sys.stdin.readline())
+assert body["query"]["query_string"]["query"] == "kubernetes.pod_name:quickwit-e2e-m", body
+assert body["size"] == 50, body
+' || return 1
+}
+
+assert_msearch_hits_accepts_an_exact_response() {
+  local ndjson="$E2E_TMP/ms-docs.ndjson"
+  printf '{"log":"ms line 1","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  local resp='{"responses":[{"status":200,"hits":{"total":{"value":1},"hits":[{"_index":"logs-e2e","_source":{"log":"ms line 1","kubernetes":{"pod_name":"quickwit-e2e-m"}}}]}}]}'
+  assert_msearch_hits "$resp" "$ndjson"
+}
+
+assert_msearch_hits_rejects_zero_total() {
+  local ndjson="$E2E_TMP/ms-docs2.ndjson" out status
+  printf '{"log":"ms line 1","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  local resp='{"responses":[{"status":200,"hits":{"total":{"value":0},"hits":[]}}]}'
+  out=$(assert_msearch_hits "$resp" "$ndjson" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'total' || return 1
+}
+
+assert_msearch_hits_rejects_different_logs() {
+  local ndjson="$E2E_TMP/ms-docs3.ndjson" out status
+  printf '{"log":"ms line 1","timestamp":100,"kubernetes":{"namespace_name":"e2e","pod_name":"quickwit-e2e-m"}}\n' > "$ndjson"
+  local resp='{"responses":[{"status":200,"hits":{"total":{"value":1},"hits":[{"_source":{"log":"tampered","kubernetes":{"pod_name":"quickwit-e2e-m"}}}]}}]}'
+  out=$(assert_msearch_hits "$resp" "$ndjson" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'log' || return 1
+}
+
+fluent_bit_scenario_wires_the_write_contract() {
+  grep -q 'qw_ingest_gzip "logs-e2e"' "$ORCHESTRATOR" || return 1
+  grep -q 'write_fluentbit_docs' "$ORCHESTRATOR" || return 1
+}
+
+grafana_scenario_wires_the_read_contract() {
+  grep -q 'write_msearch_request' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_msearch' "$ORCHESTRATOR" || return 1
+  grep -q 'assert_msearch_hits' "$ORCHESTRATOR" || return 1
+}
+
+check "qw_ingest_gzip POSTs the gzipped NDJSON like the fluent-bit output" \
+  qw_ingest_gzip_posts_the_gzipped_batch
+check "qw_ingest_gzip rejects a non-200 ingest" qw_ingest_gzip_rejects_non_200
+check "write_fluentbit_docs uses the production document shape" \
+  write_fluentbit_docs_uses_the_production_shape
+check "qw_msearch POSTs to the searcher ES endpoint" \
+  qw_msearch_posts_to_the_searcher_es_endpoint
+check "write_msearch_request uses the grafana NDJSON shape" \
+  write_msearch_request_uses_the_grafana_shape
+check "assert_msearch_hits accepts an exact ES response" \
+  assert_msearch_hits_accepts_an_exact_response
+check "assert_msearch_hits rejects a zero-total response" \
+  assert_msearch_hits_rejects_zero_total
+check "assert_msearch_hits rejects different logs" \
+  assert_msearch_hits_rejects_different_logs
+check "fluent-bit scenario wires the gzip write contract" \
+  fluent_bit_scenario_wires_the_write_contract
+check "grafana scenario wires the msearch read contract" \
+  grafana_scenario_wires_the_read_contract
 
 # --------------------------------------------------------------------- summary
 

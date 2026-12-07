@@ -214,8 +214,18 @@ kind_load_image() {
   log "preload image $image into kind cluster $CLUSTER"
   case "$image" in
     *@*)
-      podman pull "$image" \
-        || fail "could not pull the digest-pinned image $image"
+      # Pull by digest to verify the pinned content. When the registry (or a
+      # host-side mirror) is unreachable but the exact digest ref already
+      # exists in the local store, proceed with that content — the store is
+      # content-addressed, so the digest ref IS the pinned content — and
+      # warn so the degraded path is visible.
+      if ! podman pull "$image"; then
+        if podman image exists "$image"; then
+          warn "could not pull $image; using the local digest-pinned content"
+        else
+          fail "could not pull the digest-pinned image $image"
+        fi
+      fi
       podman tag "$image" "$tagged" \
         || fail "could not re-tag $image as $tagged"
       ;;
@@ -571,6 +581,191 @@ for hit in hits:
     seen[log] = pod
 if seen != expected:
     sys.exit("hit log set differs from the ingested batch: %r vs %r" % (sorted(seen), sorted(expected)))
+'
+}
+
+# ---------------------------------------------------- retention helpers
+
+# write_retention_index_config <file> <index-id>: the minimal strict index
+# config with a 1-second retention — expired within a janitor cycle. The
+# index_uri is derived from default_index_root_uri (s3://quickwit/indexes),
+# so the expired splits land in the same RustFS bucket.
+write_retention_index_config() {
+  local file=$1 index_id=$2
+  cat > "$file" << EOF
+{
+  "version": "0.9",
+  "index_id": "$index_id",
+  "doc_mapping": {
+    "mode": "strict",
+    "field_mappings": [
+      {"name": "log", "type": "text", "tokenizer": "default"},
+      {"name": "timestamp", "type": "datetime", "input_formats": ["unix_timestamp"], "output_format": "unix_timestamp_secs", "stored": true}
+    ],
+    "timestamp_field": "timestamp"
+  },
+  "retention": {
+    "period": "1 second",
+    "schedule": "hourly"
+  }
+}
+EOF
+}
+
+# qw_index_create <index-id> <config-file>: POST the index config; accepts
+# only 200, the response body lands in $E2E_TMP for diagnostics.
+qw_index_create() {
+  local index_id=$1 config=$2 status
+  status=$(curl -sS -o "$E2E_TMP/index-create-response.json" -w '%{http_code}' \
+    --max-time 30 -X POST -H 'Content-Type: application/json' \
+    --data-binary "@$config" \
+    "$INDEXER_FORWARD_URL/api/v1/indexes") || return 1
+  if [ "$status" != "200" ]; then
+    printf 'index create %s: expected HTTP 200, got %s\n' "$index_id" "${status:-none}" >&2
+    # The response body carries quickwit's validation message (no
+    # credentials); show it so the failure is diagnosable without a rerun.
+    cat "$E2E_TMP/index-create-response.json" > /dev/null 2>&1 \
+      && printf 'create response: ' >&2 && cat "$E2E_TMP/index-create-response.json" >&2 \
+      && printf '\n' >&2
+    return 1
+  fi
+}
+
+# qw_index_status <index-id>: print the GET status code for the index.
+qw_index_status() {
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    "$INDEXER_FORWARD_URL/api/v1/indexes/$1"
+}
+
+# qw_index_uid <index-id>: print the index uid from its metadata, so the
+# split objects can be scoped to indexes/<uid> in the RustFS listing (the
+# indexes/ root also holds every other index created this run).
+qw_index_uid() {
+  local body
+  body=$(curl -sS --max-time 10 "$INDEXER_FORWARD_URL/api/v1/indexes/$1") || return 1
+  printf '%s' "$body" | python3 -c '
+import json, sys
+meta = json.load(sys.stdin)
+uid = meta.get("uid") or ""
+if not uid:
+    sys.exit("index metadata carries no uid")
+sys.stdout.write(uid)
+'
+}
+
+# retention_enforced <index-id> <uid>: the janitor's work is only provable
+# when BOTH are true — the index metadata is gone (404) and its split
+# objects are gone from the bucket. Polling on any weaker signal (200 with
+# no hits, a lingering empty index) would pass on partial cleanup.
+retention_enforced() {
+  [ "$(qw_index_status "$1")" = "404" ] || return 1
+  if quickwit_path_exists "indexes/$2"; then
+    return 1
+  fi
+}
+
+# template_retention_period: print the stored logs template's retention
+# period (the retention scenario asserts it is untouched).
+template_retention_period() {
+  qw_template_get | python3 -c '
+import json, sys
+template = json.load(sys.stdin)
+sys.stdout.write((template.get("retention") or {}).get("period") or "")
+'
+}
+
+# ------------------------------------------- fluent-bit / grafana contracts
+
+# FLUENTBIT_DOCS_FILE / GRAFANA_DOCS_FILE: per-scenario document batches
+# (consumed by the scenarios in quickwit-e2e.sh).
+# shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
+FLUENTBIT_DOCS_FILE=$E2E_TMP/fluentbit-docs.ndjson
+# shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
+GRAFANA_DOCS_FILE=$E2E_TMP/grafana-docs.ndjson
+
+# write_fluentbit_docs <file> [count]: the document shape fluent-bit ships
+# (the chart's quickwit output: kubernetes metadata from the kubernetes
+# filter, Json_Date_Key timestamp, log message). The index is the production
+# naming logs-<namespace_name> — logs-e2e here — shared by every pod in the
+# namespace across runs, so the run marker in kubernetes.pod_name keeps the
+# assertions isolated.
+write_fluentbit_docs() {
+  local file=$1 count=${2:-$E2E_DOC_COUNT} i ts base
+  base=$(date +%s)
+  : > "$file"
+  for i in $(seq 1 "$count"); do
+    ts=$((base - count + i))
+    printf '{"log":"fluent-bit e2e line %s %s","timestamp":%s,"kubernetes":{"namespace_name":"e2e","pod_name":"%s","docker_id":"docker-fb-%s-%s","container_name":"e2e"}}\n' \
+      "$i" "$E2E_DOC_MARKER" "$ts" "$E2E_MARKER_POD" "$E2E_DOC_MARKER" "$i" >> "$file"
+  done
+}
+
+# qw_ingest_gzip <index-id> <ndjson-file>: the fluent-bit output ships with
+# Compress true — the same NDJSON body, gzipped, with Content-Encoding:
+# gzip. commit=force answers after the commit, so the docs are searchable
+# on return (0.9.3 rejects commit=wait; see qw_ingest).
+qw_ingest_gzip() {
+  local index_id=$1 ndjson=$2 status
+  local gzipped="$ndjson.gz"
+  gzip -c "$ndjson" > "$gzipped"
+  status=$(curl -sS -o "$E2E_TMP/ingest-response.json" -w '%{http_code}' \
+    --max-time 120 -X POST \
+    -H 'Content-Type: application/json' -H 'Content-Encoding: gzip' \
+    --data-binary "@$gzipped" \
+    "$INDEXER_FORWARD_URL/api/v1/$index_id/ingest?commit=force") || return 1
+  if [ "$status" != "200" ]; then
+    printf 'gzip ingest %s: expected HTTP 200, got %s\n' "$index_id" "${status:-none}" >&2
+    return 1
+  fi
+}
+
+# write_msearch_request <file> <index-id> <query>: the exact msearch NDJSON
+# grafana sends through the controller — a header line carrying the concrete
+# index ids (the controller rewrites them per workspace) and a body line
+# with the query_string query.
+write_msearch_request() {
+  local file=$1 index_id=$2 query=$3
+  printf '{"index":["%s"]}\n{"query":{"query_string":{"query":"%s"}},"size":50}\n' \
+    "$index_id" "$query" > "$file"
+}
+
+# qw_msearch <request-file>: POST the msearch NDJSON to the searcher's
+# ES-compatible endpoint — the upstream the controller's QuickwitProxyView
+# forwards to — and print the ES response.
+qw_msearch() {
+  curl -sS --max-time 30 -X POST -H 'Content-Type: application/json' \
+    --data-binary "@$1" \
+    "$SEARCHER_FORWARD_URL/api/v1/_elastic/_msearch"
+}
+
+# assert_msearch_hits <response-json> <ndjson-file>: the ES response must
+# carry the batch back — responses[0] status 200, hits.total equal to the
+# batch size, and the _source.log set equal to the shipped logs exactly.
+assert_msearch_hits() {
+  local response=$1 ndjson=$2
+  printf '%s' "$response" | NDJSON="$ndjson" python3 -c '
+import json, os, sys
+data = json.load(sys.stdin)
+responses = data.get("responses") or []
+if not responses:
+    sys.exit("msearch response carries no responses")
+first = responses[0]
+if first.get("status") != 200:
+    sys.exit("msearch response status %r != 200" % first.get("status"))
+expected = []
+with open(os.environ["NDJSON"], encoding="utf-8") as stream:
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        expected.append(json.loads(line)["log"])
+hits = (first.get("hits") or {})
+total = (hits.get("total") or {})
+if total.get("value") != len(expected):
+    sys.exit("hits.total.value %r != batch size %d" % (total.get("value"), len(expected)))
+returned = [hit.get("_source", {}).get("log") for hit in hits.get("hits") or []]
+if sorted(returned) != sorted(expected):
+    sys.exit("_source.log set differs from the shipped batch: %r vs %r" % (sorted(returned), sorted(expected)))
 '
 }
 
