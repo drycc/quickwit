@@ -35,7 +35,15 @@ E2E_ONLY=${E2E_ONLY:-}
 export REPO_ROOT
 export PROFILE E2E_REUSE E2E_KEEP E2E_ONLY
 
-CLUSTER=${CLUSTER:-$(e2e_cluster_name)}
+CLUSTER=$(e2e_cluster_name)
+if [ "$E2E_REUSE" = "1" ]; then
+  mkdir -p "$HOME/.cache/drycc-quickwit-e2e"
+fi
+# The cluster name is always harness-generated: an inherited CLUSTER names a
+# resource this run did not create, and cleanup only ever deletes run-owned
+# resources (RUN_CREATED_CLUSTER in e2e_lib.sh). Fresh runs keep their
+# kubeconfig under the owned $E2E_TMP; reuse runs keep it outside, in the
+# dev cache, so it survives the tmp cleanup between runs.
 if [ "$E2E_REUSE" = "1" ]; then
   mkdir -p "$HOME/.cache/drycc-quickwit-e2e"
   export KUBECONFIG=${KUBECONFIG:-$HOME/.cache/drycc-quickwit-e2e/kubeconfig-$CLUSTER}
@@ -199,16 +207,16 @@ scenario_grafana() {
   port_forward_searcher
   write_ingest_docs "$GRAFANA_DOCS_FILE"
 
-  log "ship $E2E_DOC_COUNT docs into $E2E_TEST_INDEX"
-  qw_ingest "$E2E_TEST_INDEX" "$GRAFANA_DOCS_FILE" \
-    || fail "ingest into $E2E_TEST_INDEX failed"
+  log "ship $E2E_DOC_COUNT docs into $GRAFANA_INDEX"
+  qw_ingest "$GRAFANA_INDEX" "$GRAFANA_DOCS_FILE" \
+    || fail "ingest into $GRAFANA_INDEX failed"
 
   local request="$E2E_TMP/msearch-request.ndjson"
-  write_msearch_request "$request" "$E2E_TEST_INDEX" \
+  write_msearch_request "$request" "$GRAFANA_INDEX" \
     "kubernetes.pod_name:$E2E_MARKER_POD"
   log "query the batch through the ES-compatible _msearch endpoint"
   local response
-  response=$(qw_msearch "$request") || fail "msearch on $E2E_TEST_INDEX failed"
+  response=$(qw_msearch "$request") || fail "msearch on $GRAFANA_INDEX failed"
   assert_msearch_hits "$response" "$GRAFANA_DOCS_FILE" \
     || fail "the _msearch response does not carry the shipped batch in _source"
 }
@@ -280,14 +288,27 @@ scenario_retention() {
     "$E2E_DOC_MARKER" "$(date +%s)" "$E2E_DOC_MARKER" > "$ndjson"
   qw_ingest "$index_id" "$ndjson" || fail "retention doc ingest failed"
 
+  log "assert the batch actually landed in the bucket before waiting"
+  local upload_status=0
+  retention_index_uploaded "$E2E_TMP/indexes-before" || upload_status=$?
+  if [ "$upload_status" -eq 2 ]; then
+    fail "could not list storage:quickwit/indexes after the ingest"
+  elif [ "$upload_status" -eq 1 ]; then
+    fail "the retention index added no split objects to the bucket"
+  fi
+
   log "wait for the janitor to enforce the retention (bounded 180s)"
   if ! wait_for 180 retention_enforced "$index_id" "$E2E_TMP/indexes-before"; then
     # Weaker contract fallback (0.9.3 semantics may change with a quickwit
     # bump): the index metadata lingers but the expired split objects are
-    # gone — the bucket listing is back to the pre-create set. Record which
-    # contract ran in the output.
-    if [ "$(quickwit_path_listing indexes)" = "$(cat "$E2E_TMP/indexes-before")" ]; then
+    # gone — the bucket listing is back to the pre-create set. A failed
+    # observation is never treated as held. Record which contract ran.
+    local weak_status=0
+    retention_weak_held "$E2E_TMP/indexes-before" || weak_status=$?
+    if [ "$weak_status" -eq 0 ]; then
       warn "index metadata still present after 180s; the weaker contract held (splits gone)"
+    elif [ "$weak_status" -eq 2 ]; then
+      fail "could not list storage:quickwit/indexes after the wait"
     else
       fail "expired data still present after 180s (janitor did not enforce the retention)"
     fi
@@ -345,7 +366,10 @@ selected_scenarios() {
     all+=("${EXTENDED_SCENARIOS[@]+"${EXTENDED_SCENARIOS[@]}"}")
   fi
   if [ -n "$E2E_ONLY" ]; then
-    printf '%s\n' "$E2E_ONLY"
+    # Comma-separated scenarios run in one process: they share the run
+    # marker, which is exactly what the ingest-search → grafana sequence
+    # regression needs.
+    printf '%s\n' "$E2E_ONLY" | tr ',' '\n'
     return
   fi
   printf '%s\n' "${all[@]+"${all[@]}"}"

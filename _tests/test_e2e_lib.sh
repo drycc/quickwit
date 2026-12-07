@@ -55,7 +55,14 @@ check() {
 }
 
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/quickwit-e2e-lib-test.XXXXXX")
-cleanup_test_tmp() { rm -rf "$TEST_TMP"; }
+# Only the main shell may run the EXIT-trap cleanup: bash subshells inherit
+# the EXIT trap, and a subshell exiting mid-suite must never delete the
+# shared fixture tree.
+MAIN_SHELL_PID=$BASHPID
+cleanup_test_tmp() {
+  [ "$BASHPID" = "$MAIN_SHELL_PID" ] || return 0
+  rm -rf "$TEST_TMP"
+}
 trap cleanup_test_tmp EXIT
 
 # Fake tools record every invocation so assertions stay observable without
@@ -76,10 +83,21 @@ case "\$1" in
 esac
 exit 0
 EOF
+# The fake kubectl records stdin for `apply -f -` (rendered manifests).
+KUBECTL_STDIN_LOG="$TEST_TMP/kubectl-stdin.log"
 cat > "$FAKE_BIN/kubectl" << EOF
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$KUBECTL_LOG"
 [ "\${FAKE_KUBECTL_FAIL:-0}" = "1" ] && exit 1
+case "\$*" in
+  *"apply -f -"*) cat >> "$KUBECTL_STDIN_LOG" ;;
+esac
+case "\$*" in
+  *"delete pod"*)
+    # The data-loss simulation: once the pods are deleted, the stateful
+    # fake curl serves the shrunk hit set (see FAKE_LOSS_TRIGGER).
+    [ -n "\${FAKE_LOSS_TRIGGER:-}" ] && : > "\$FAKE_LOSS_TRIGGER" ;;
+esac
 case "\$1" in
   version) printf 'Client Version: v1.36.1\n' ;;
 esac
@@ -206,6 +224,8 @@ cleanup_deletes_named_cluster_and_tmp_only() {
     CLUSTER=drycc-quickwit-e2e-4242-1700000000
     KUBECONFIG="$kc"
     E2E_TMP="$dir"
+    E2E_TMP_OWNED=1
+    RUN_CREATED_CLUSTER=1
     E2E_REUSE=0
     E2E_KEEP=0
     cleanup
@@ -213,13 +233,56 @@ cleanup_deletes_named_cluster_and_tmp_only() {
 
   # Exactly one kind invocation, `delete cluster` with the explicit name.
   [ "$(wc -l < "$KIND_LOG")" -eq 1 ] || return 1
-  grep -q '^kind delete cluster --name drycc-quickwit-e2e-4242-1700000000 --kubeconfig '"$dir"'/kubeconfig$' "$KIND_LOG" || return 1
+  grep -q '^kind delete cluster --name drycc-quickwit-e2e-4242-1700000000 --kubeconfig '"$dir""/kubeconfig\$" "$KIND_LOG" || return 1
   # Never the blanket multi-cluster form.
   grep -q 'delete clusters' "$KIND_LOG" && return 1
   grep -q -- '--all' "$KIND_LOG" && return 1
   # Only $E2E_TMP (including the kubeconfig inside it) was removed.
   [ ! -e "$dir" ] || return 1
   [ -e "$decoy/keep" ] || return 1
+}
+
+# A cluster this run did not create is never deleted, however it was named.
+cleanup_never_deletes_a_foreign_cluster() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-foreign-cluster"
+  mkdir -p "$dir"
+  # A kubeconfig the run found on disk must survive an unowned cleanup.
+  : > "$dir/kubeconfig"
+  (
+    CLUSTER=someone-elses-cluster
+    KUBECONFIG="$dir/kubeconfig"
+    E2E_TMP="$dir"
+    E2E_TMP_OWNED=0
+    RUN_CREATED_CLUSTER=0
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  )
+  [ ! -s "$KIND_LOG" ] || return 1
+  [ -f "$dir/kubeconfig" ] || return 1
+}
+
+# An externally supplied E2E_TMP belongs to the caller: only a directory the
+# harness created (E2E_TMP_OWNED=1) is ever removed recursively.
+cleanup_never_removes_a_foreign_tmp() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-foreign-tmp"
+  mkdir -p "$dir"
+  touch "$dir/user-file"
+
+  (
+    CLUSTER=""
+    KUBECONFIG=""
+    E2E_TMP="$dir"
+    E2E_TMP_OWNED=0
+    RUN_CREATED_CLUSTER=0
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  )
+
+  [ -f "$dir/user-file" ] || return 1
 }
 
 cleanup_keeps_cluster_and_tmp_when_e2e_keep() {
@@ -231,6 +294,8 @@ cleanup_keeps_cluster_and_tmp_when_e2e_keep() {
     CLUSTER=drycc-quickwit-e2e-keep
     KUBECONFIG=""
     E2E_TMP="$dir"
+    E2E_TMP_OWNED=1
+    RUN_CREATED_CLUSTER=1
     E2E_REUSE=0
     E2E_KEEP=1
     cleanup
@@ -249,6 +314,8 @@ cleanup_reuse_keeps_cluster_deletes_tmp() {
     CLUSTER=drycc-quickwit-e2e-dev
     KUBECONFIG="$HOME/.cache/drycc-quickwit-e2e/kubeconfig-drycc-quickwit-e2e-dev"
     E2E_TMP="$dir"
+    E2E_TMP_OWNED=1
+    RUN_CREATED_CLUSTER=0
     E2E_REUSE=1
     E2E_KEEP=0
     cleanup
@@ -272,6 +339,8 @@ cleanup_preserves_inherited_kubeconfig() {
     CLUSTER=drycc-quickwit-e2e-inherited
     KUBECONFIG="$kc"
     E2E_TMP="$dir"
+    E2E_TMP_OWNED=1
+    RUN_CREATED_CLUSTER=1
     E2E_REUSE=0
     E2E_KEEP=0
     cleanup
@@ -297,12 +366,17 @@ cleanup_stops_recorded_port_forwards() {
     cleanup
   )
 
-  # The recorded background process must be gone; the unrecorded one survives.
-  ! kill -0 "$pid" 2> /dev/null
+  # The recorded background process must be gone; use the harness's own
+  # liveness semantics so a mid-exit zombie cannot flake the assertion.
+  ! child_alive "$pid" 2> /dev/null
 }
 
-check "cleanup deletes only the named cluster and \$E2E_TMP" \
+check "cleanup deletes only its own cluster and owned \$E2E_TMP" \
   cleanup_deletes_named_cluster_and_tmp_only
+check "cleanup never deletes a cluster this run did not create" \
+  cleanup_never_deletes_a_foreign_cluster
+check "cleanup never removes an externally supplied \$E2E_TMP" \
+  cleanup_never_removes_a_foreign_tmp
 check "cleanup keeps cluster and artifacts when E2E_KEEP=1" \
   cleanup_keeps_cluster_and_tmp_when_e2e_keep
 check "cleanup keeps the cluster when E2E_REUSE=1" \
@@ -383,6 +457,43 @@ setup_kind_accepts_ci_versions_and_creates() {
   grep -q '^kind create cluster --name drycc-quickwit-e2e-7-1700000001 ' "$KIND_LOG" || return 1
   grep -q -- '--kubeconfig' "$KIND_LOG" || return 1
   grep -q 'kubectl wait --for=condition=Ready nodes --all' "$KUBECTL_LOG" || return 1
+}
+
+setup_kind_records_ownership_of_the_created_cluster() {
+  (
+    export CLUSTER=drycc-quickwit-e2e-owned
+    export KUBECONFIG="$TEST_TMP/owned-kubeconfig"
+    export E2E_TMP="$TEST_TMP/owned-tmp"
+    mkdir -p "$E2E_TMP/bin"
+    export E2E_REUSE=0
+    export FAKE_KIND_CLUSTERS=
+    setup_kind > /dev/null
+    [ "$RUN_CREATED_CLUSTER" = "1" ] || return 1
+  )
+}
+
+setup_kind_refuses_an_existing_fresh_name() {
+  : > "$KIND_LOG"
+  local out status
+  out=$(
+    export CLUSTER=drycc-quickwit-e2e-taken
+    export KUBECONFIG="$TEST_TMP/taken-kubeconfig"
+    export E2E_TMP="$TEST_TMP/taken-tmp"
+    mkdir -p "$E2E_TMP/bin"
+    export E2E_REUSE=0
+    export FAKE_KIND_CLUSTERS=drycc-quickwit-e2e-taken
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'already exists' || return 1
+  # A foreign cluster with that name is never touched.
+  if grep -q 'create cluster' "$KIND_LOG"; then
+    return 1
+  fi
+  if grep -q 'delete cluster' "$KIND_LOG"; then
+    return 1
+  fi
 }
 
 setup_kind_inherits_provider() {
@@ -487,6 +598,10 @@ setup_kind_fails_without_podman() {
 
 check "setup_kind records host versions, creates the cluster, waits nodes Ready" \
   setup_kind_accepts_ci_versions_and_creates
+check "setup_kind marks a created cluster as run-owned" \
+  setup_kind_records_ownership_of_the_created_cluster
+check "setup_kind refuses an existing fresh name without touching it" \
+  setup_kind_refuses_an_existing_fresh_name
 check "setup_kind honors an inherited provider" setup_kind_inherits_provider
 check "setup_kind accepts helm v4" setup_kind_accepts_helm_v4
 check "setup_kind rejects helm v2 before any cluster creation" setup_kind_rejects_helm_v2
@@ -658,6 +773,15 @@ case "\$1" in
     done ;;
   exec) [ "\$3" = "crictl" ] && printf 'IMAGE  TAG  SIZE\ndocker.io/library/postgres  18  10MB\ndocker.io/rustfs/rustfs  1.0.7  15MB\nregistry.drycc.cc/drycc/quickwit  %s  20MB\nregistry.drycc.cc/drycc/python-dev  latest  5MB\n' "\$(cat "$TEST_TMP/last-qw-version" 2>/dev/null || printf e2e-test)" ;;
 esac
+case "\$*" in
+  *"port-forward"*)
+    # A real kubectl port-forward stays running until killed; emulate that
+    # so the liveness checks see a stable child. FAKE_KUBECTL_PF_EXIT=1
+    # emulates the bind-conflict exit.
+    [ "\${FAKE_KUBECTL_PF_EXIT:-0}" = "1" ] && exit 1
+    sleep 300
+    ;;
+esac
 exit 0
 EOF
 
@@ -796,7 +920,8 @@ install_database_fixture_wires_the_full_path() {
   # The fixture image is preloaded by digest before any kubectl work.
   grep -q "^podman pull $POSTGRES_IMAGE\$" "$PODMAN_LOG" || return 1
   grep -q '^kubectl create namespace drycc-quickwit --dry-run=client' "$KUBECTL_LOG" || return 1
-  grep -q "^kubectl apply -f $REPO_ROOT/_tests/postgres.yaml\$" "$KUBECTL_LOG" || return 1
+  # The manifest is rendered (image tag override) and applied via stdin.
+  grep -q 'name: drycc-database' "$KUBECTL_STDIN_LOG" || return 1
   grep -q '^kubectl -n drycc-quickwit rollout status deployment/drycc-database --timeout=300s$' "$KUBECTL_LOG" || return 1
   # Bounded pg_isready wait against the fixture deployment.
   grep -q 'exec deploy/drycc-database -- pg_isready' "$KUBECTL_LOG" || return 1
@@ -853,6 +978,55 @@ check "install_database_fixture preloads, applies, waits rollout and pg_isready"
 check "postgres.yaml wires the chart's database-creds contract" \
   postgres_yaml_wires_the_chart_contract
 
+# -------------------------------------------- fixture image overrides (I3)
+
+install_database_fixture_renders_the_override_image() {
+  : > "$KUBECTL_STDIN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-db
+    export POSTGRES_IMAGE=docker.io/example/pg:9@sha256:aaaa
+    install_database_fixture
+  ) || return 1
+  # The override tag actually reaches the rendered Deployment, not just the
+  # preload: the pod would otherwise pull a hardcoded default the node
+  # cannot fetch.
+  grep -q 'image: docker.io/example/pg:9$' "$KUBECTL_STDIN_LOG" || return 1
+  if grep -q 'image: docker.io/library/postgres:18$' "$KUBECTL_STDIN_LOG"; then
+    return 1
+  fi
+}
+
+install_database_fixture_renders_the_default_image_by_default() {
+  : > "$KUBECTL_STDIN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-db
+    # The lib pins POSTGRES_IMAGE to the digest-pinned default; the rendered
+    # tag part must be that default.
+    install_database_fixture
+  ) || return 1
+  grep -q 'image: docker.io/library/postgres:18$' "$KUBECTL_STDIN_LOG" || return 1
+}
+
+install_storage_fixture_renders_the_override_image() {
+  : > "$KUBECTL_STDIN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-store
+    export RUSTFS_IMAGE=docker.io/example/rustfs:9@sha256:bbbb
+    install_storage_fixture
+  ) || return 1
+  grep -q 'image: docker.io/example/rustfs:9$' "$KUBECTL_STDIN_LOG" || return 1
+  if grep -q 'image: docker.io/rustfs/rustfs:1.0.7$' "$KUBECTL_STDIN_LOG"; then
+    return 1
+  fi
+}
+
+check "install_database_fixture renders the overridden image into the pod" \
+  install_database_fixture_renders_the_override_image
+check "install_database_fixture renders the default image by default" \
+  install_database_fixture_renders_the_default_image_by_default
+check "install_storage_fixture renders the overridden image into the pod" \
+  install_storage_fixture_renders_the_override_image
+
 # ------------------------------------------------- rustfs fixture (Task 3)
 
 install_storage_fixture_wires_the_full_path() {
@@ -864,7 +1038,8 @@ install_storage_fixture_wires_the_full_path() {
   ) || return 1
   grep -q "^podman pull $RUSTFS_IMAGE\$" "$PODMAN_LOG" || return 1
   grep -q '^kubectl create namespace drycc-quickwit --dry-run=client' "$KUBECTL_LOG" || return 1
-  grep -q "^kubectl apply -f $REPO_ROOT/_tests/rustfs.yaml\$" "$KUBECTL_LOG" || return 1
+  # The manifest is rendered (image tag override) and applied via stdin.
+  grep -q 'name: drycc-storage' "$KUBECTL_STDIN_LOG" || return 1
   grep -q '^kubectl -n drycc-quickwit rollout status deployment/drycc-storage --timeout=300s$' "$KUBECTL_LOG" || return 1
 }
 
@@ -931,6 +1106,12 @@ case "\$*" in
   *"rclone lsf storage:quickwit"*) printf '%s' "\${FAKE_QW_RCLONE_LSF:-}" ;;
   *"printenv POSTGRES_USER"*) printf 'e2e-quickwit\n' ;;
   *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-registry.drycc.cc/drycc/quickwit:e2e-existing}" ;;
+esac
+case "\$*" in
+  *"delete pod"*)
+    # The data-loss simulation: once the pods are deleted, the stateful
+    # fake curl serves the shrunk hit set (see FAKE_LOSS_TRIGGER).
+    [ -n "\${FAKE_LOSS_TRIGGER:-}" ] && : > "\$FAKE_LOSS_TRIGGER" ;;
 esac
 exit 0
 EOF
@@ -1413,8 +1594,60 @@ template_scenario_uses_the_template_get() {
   grep -q 'qw_template_get' "$ORCHESTRATOR" || return 1
 }
 
+port_forward_reuses_a_live_role_forward() {
+  : > "$KUBECTL_LOG"
+  sleep 300 &
+  local live=$!
+  (
+    export INDEXER_FORWARD_PID=$live
+    port_forward_indexer
+  )
+  local status=$?
+  kill "$live" 2> /dev/null
+  [ "$status" -eq 0 ] || return 1
+  # Reuse means no second kubectl port-forward was started.
+  if grep -q 'port-forward' "$KUBECTL_LOG"; then
+    return 1
+  fi
+}
+
+port_forward_fails_when_the_new_child_exits() {
+  local status=0
+  (
+    # The child dies immediately (bind conflict) and the port has no
+    # listener: the health poll must fail fast on child liveness instead of
+    # waiting out the deadline.
+    export FAKE_KUBECTL_PF_EXIT=1
+    export FAKE_CURL_CODE=000
+    export INDEXER_FORWARD_PID=
+    port_forward_indexer
+  ) || status=$?
+  [ "$status" -ne 0 ] || return 1
+}
+
+forward_healthy_rejects_a_killed_child() {
+  # A killed (reaped) port-forward child must not count as alive even when
+  # something answers the health port.
+  sleep 300 &
+  local child=$!
+  kill "$child"
+  wait "$child" 2> /dev/null
+  local status=0
+  (
+    export FAKE_CURL_CODE=200
+    forward_healthy "$child" "http://127.0.0.1:17280"
+  ) || status=$?
+  [ "$status" -ne 0 ] || return 1
+}
+
 check "port_forward_indexer forwards the indexer Service on 17280" \
   port_forward_indexer_targets_the_service
+check "port_forward_indexer reuses a live role forward" \
+  port_forward_reuses_a_live_role_forward
+check "port_forward_indexer fails when the new child exits" \
+  port_forward_fails_when_the_new_child_exits
+check "forward_healthy rejects a killed child even with a 200 on the port" \
+  forward_healthy_rejects_a_killed_child
 check "port_forward_searcher forwards the searcher Service on 17281" \
   port_forward_searcher_targets_the_service
 check "port forwards record their PIDs for stop_port_forwards" \
@@ -1770,6 +2003,200 @@ check "assert_template_shape rejects a changed retention" \
   assert_template_shape_rejects_a_changed_retention
 check "upgrade-idempotency scenario wires the contract" \
   upgrade_idempotency_scenario_wires_the_contract
+
+retention_listing_helpers_distinguish_outcomes() {
+  local before="$E2E_TMP/i1-before"
+  printf 'indexes/a/\nindexes/b/\n' | sort > "$before"
+  # uploaded: the listing grew since the pre-create capture.
+  (
+    export FAKE_QW_INDEXES_LISTING="indexes/a/
+indexes/b/
+indexes/c/"
+    retention_index_uploaded "$before"
+  ) || return 1
+  # uploaded: a failed observation is never a positive answer (status 2).
+  local st=0
+  (
+    export FAKE_KUBECTL_FAIL=1
+    retention_index_uploaded "$before"
+  ) || st=$?
+  [ "$st" -eq 2 ] || return 1
+  # uploaded: identical listing means nothing new arrived (status 1).
+  st=0
+  (
+    export FAKE_QW_INDEXES_LISTING="indexes/a/
+indexes/b/"
+    retention_index_uploaded "$before"
+  ) || st=$?
+  [ "$st" -eq 1 ] || return 1
+  # weak_held: the listing is back to the pre-create set.
+  (
+    export FAKE_QW_INDEXES_LISTING="indexes/a/
+indexes/b/"
+    retention_weak_held "$before"
+  ) || return 1
+  # weak_held: a failed observation is never "held" (status 2).
+  st=0
+  (
+    export FAKE_KUBECTL_FAIL=1
+    retention_weak_held "$before"
+  ) || st=$?
+  [ "$st" -eq 2 ] || return 1
+  # weak_held: a remaining extra index is not held (status 1).
+  st=0
+  (
+    export FAKE_QW_INDEXES_LISTING="indexes/a/
+indexes/b/
+indexes/c/"
+    retention_weak_held "$before"
+  ) || st=$?
+  [ "$st" -eq 1 ] || return 1
+}
+
+retention_scenario_wires_the_listing_guards() {
+  grep -q 'retention_index_uploaded' "$ORCHESTRATOR" || return 1
+  grep -q 'retention_weak_held' "$ORCHESTRATOR" || return 1
+  # The weak branch must never treat a failed observation as success.
+  if grep -A4 'weak contract held' "$ORCHESTRATOR" | grep -q 'warn'; then
+    grep -B6 'weak contract held' "$ORCHESTRATOR" | grep -q 'retention_weak_held' || return 1
+  fi
+}
+
+check "retention listing helpers distinguish uploaded/held/failed" \
+  retention_listing_helpers_distinguish_outcomes
+check "retention scenario wires the listing guards" \
+  retention_scenario_wires_the_listing_guards
+
+# ------------------------------------------ persistence behavior (I4/C1)
+
+# A STATEFUL fake curl: /search calls synthesize hits from the query's own
+# run marker, so orchestrator scenario runs can be driven end to end for any
+# marker without knowing it in advance. FAKE_SEARCH_HITS shrinks the batch
+# to simulate data loss after the pod replacement.
+cat > "$FAKE_BIN/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$CURL_LOG"
+has_o=0
+prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-o" ]; then printf '%s' "\${FAKE_CURL_BODY:-}" > "\$a"; has_o=1; fi
+  prev="\$a"
+done
+if printf '%s\n' "\$*" | grep -q '_msearch'; then
+  reqfile=\$(printf '%s\n' "\$*" | sed -n 's|.*--data-binary @\([^ ]*\).*|\1|p')
+  marker=\$(sed -n '2s/.*pod_name:\\(quickwit-e2e-[0-9]*-[0-9]*\\).*/\\1/p' "\$reqfile")
+  bare=\${marker#quickwit-e2e-}
+  total=\${FAKE_SEARCH_HITS:-5}
+  if [ -n "\${FAKE_LOSS_TRIGGER:-}" ] && [ -e "\$FAKE_LOSS_TRIGGER" ]; then
+    total=\${FAKE_LOST_HITS:-2}
+  fi
+  out=\$(printf '{"responses":[{"status":200,"hits":{"total":{"value":%s},"hits":[' "\$total")
+  i=1
+  while [ "\$i" -le "\$total" ]; do
+    [ "\$i" -gt 1 ] && out="\$out,"
+    out="\$out\$(printf '{"_source":{"log":"e2e ingest line %s %s","kubernetes":{"pod_name":"%s"}}}' "\$i" "\$bare" "\$marker")"
+    i=\$((i + 1))
+  done
+  out="\${out}]}}]}"
+  printf '%s' "\$out"
+  exit \${FAKE_CURL_EXIT:-0}
+fi
+if printf '%s\n' "\$*" | grep -q '/search'; then
+  marker=\$(printf '%s\n' "\$*" | sed -n 's/.*pod_name:\\(quickwit-e2e-[0-9]*-[0-9]*\\).*/\\1/p')
+  bare=\${marker#quickwit-e2e-}
+  total=\${FAKE_SEARCH_HITS:-5}
+  if [ -n "\${FAKE_LOSS_TRIGGER:-}" ] && [ -e "\$FAKE_LOSS_TRIGGER" ]; then
+    total=\${FAKE_LOST_HITS:-2}
+  fi
+  out=\$(printf '{"num_hits":%s,"hits":[' "\$total")
+  i=1
+  while [ "\$i" -le "\$total" ]; do
+    [ "\$i" -gt 1 ] && out="\$out,"
+    out="\$out\$(printf '{"log":"e2e ingest line %s %s","kubernetes":{"pod_name":"%s"}}' "\$i" "\$bare" "\$marker")"
+    i=\$((i + 1))
+  done
+  out="\${out}]}"
+  printf '%s' "\$out"
+  exit \${FAKE_CURL_EXIT:-0}
+fi
+if [ "\$has_o" = "1" ] && printf '%s\n' "\$*" | grep -q -- '-w'; then
+  printf '%s' "\${FAKE_CURL_CODE:-200}"
+elif [ "\$has_o" = "0" ]; then
+  printf '%s' "\${FAKE_CURL_BODY:-}"
+fi
+exit \${FAKE_CURL_EXIT:-0}
+EOF
+chmod +x "$FAKE_BIN/curl"
+
+orchestrator_ingest_search_then_grafana_runs_green_in_process() {
+  # The C1 regression: both scenarios in ONE process share the marker, so a
+  # grafana index reuse of ingest-search's index would double the hits and
+  # fail this sequence.
+  local out status
+  out=$(
+    export PATH="$FAKE_BIN:$PATH"
+    export PROFILE=core
+    export E2E_ONLY=ingest-search,grafana
+    export CLUSTER=drycc-quickwit-e2e-fake-c1
+    export E2E_TMP="$TEST_TMP/orch-c1-e2e"
+    export FAKE_QW_INDEXES_LISTING="indexes/abc/"
+    mkdir -p "$E2E_TMP/bin"
+    bash "$ORCHESTRATOR" 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'PASS ingest-search' || return 1
+  printf '%s' "$out" | grep -q 'PASS grafana' || return 1
+}
+
+orchestrator_persistence_runs_green_with_fakes() {
+  : > "$KUBECTL_LOG"
+  local out status
+  out=$(
+    export PATH="$FAKE_BIN:$PATH"
+    export PROFILE=core
+    export E2E_ONLY=persistence
+    export CLUSTER=drycc-quickwit-e2e-fake-persist
+    export E2E_TMP="$TEST_TMP/orch-persist-e2e"
+    mkdir -p "$E2E_TMP/bin"
+    bash "$ORCHESTRATOR" 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'PASS persistence' || return 1
+  # The replacement contract ran: delete by the app label, rollouts waited,
+  # forwards re-established.
+  grep -q 'delete pod -l app=drycc-quickwit' "$KUBECTL_LOG" || return 1
+  grep -q 'wait --for=condition=Ready pod -l component=drycc-quickwit-metastore' "$KUBECTL_LOG" || return 1
+}
+
+orchestrator_persistence_fails_on_data_loss() {
+  local out status
+  out=$(
+    export PATH="$FAKE_BIN:$PATH"
+    export PROFILE=core
+    export E2E_ONLY=persistence
+    export CLUSTER=drycc-quickwit-e2e-fake-loss
+    export E2E_TMP="$TEST_TMP/orch-loss-e2e"
+    mkdir -p "$E2E_TMP/bin"
+    # The loss trigger appears exactly when the scenario deletes the pods:
+    # the pre-replacement search sees the full batch, the post-replacement
+    # search sees only 2 of 5 docs.
+    export FAKE_LOSS_TRIGGER="$TEST_TMP/loss-trigger"
+    rm -f "$FAKE_LOSS_TRIGGER"
+    bash "$ORCHESTRATOR" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'hit set changed across the pod replacement' || return 1
+}
+
+check "orchestrator runs ingest-search then grafana green in one process" \
+  orchestrator_ingest_search_then_grafana_runs_green_in_process
+check "orchestrator persistence runs green with stateful fakes" \
+  orchestrator_persistence_runs_green_with_fakes
+check "orchestrator persistence fails when docs go missing" \
+  orchestrator_persistence_fails_on_data_loss
 
 # --------------------------------------------------------------------- summary
 

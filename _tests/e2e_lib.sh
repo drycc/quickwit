@@ -109,12 +109,31 @@ e2e_cluster_name() {
   fi
 }
 
+# Ownership gate for cleanup: 1 only after THIS run attempted to create the
+# cluster (the name was verified absent first, so partial creation is still
+# this run's to clean). Any pre-existing cluster is never deleted.
+RUN_CREATED_CLUSTER=0
+
 # Background kubectl port-forwards register their PID here; cleanup stops
 # every recorded forward. Helpers in later scenarios append to this list.
 E2E_PORT_FORWARD_PIDS=()
 
+# One owned PID per role: a live, healthy forward is reused, never
+# duplicated (a second bind on the fixed local port would die with
+# "address already in use" while readiness blindly accepted the old
+# listener).
+INDEXER_FORWARD_PID=
+SEARCHER_FORWARD_PID=
+
 record_port_forward_pid() {
   E2E_PORT_FORWARD_PIDS+=("$1")
+}
+
+stop_forward_pid() {
+  local pid=$1
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2> /dev/null || true
+  wait "$pid" 2> /dev/null || true
 }
 
 stop_port_forwards() {
@@ -125,6 +144,51 @@ stop_port_forwards() {
     wait "$pid" 2> /dev/null || true
   done
   E2E_PORT_FORWARD_PIDS=()
+  INDEXER_FORWARD_PID=
+  SEARCHER_FORWARD_PID=
+}
+
+# child_alive <pid>: kill -0 also succeeds on an exited-but-unreaped
+# zombie, which would let a dead port-forward pass liveness forever. Only a
+# definitive Z state counts as dead; a failed or racy /proc read falls back
+# to the kill -0 verdict (never a false "exited immediately").
+child_alive() {
+  local pid=$1 state
+  kill -0 "$pid" 2> /dev/null || return 1
+  if [ -r "/proc/$pid/stat" ]; then
+    state=$(awk '{print $3}' "/proc/$pid/stat" 2> /dev/null) || return 0
+    [ "$state" != "Z" ]
+  else
+    # The /proc entry is unreadable (raced): fall back to the kill -0
+    # verdict rather than reading it as "exited".
+    return 0
+  fi
+}
+
+# forward_healthy <pid> <base-url>: the tunnel counts only when the child
+# is alive AND its own /health/livez answers 200 — any HTTP response from
+# an unrelated listener on the port is not proof.
+forward_healthy() {
+  local pid=$1 base=$2
+  child_alive "$pid" || return 1
+  [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$base/health/livez")" = "200" ]
+}
+
+# wait_for_forward <pid> <base-url> <what>: bounded wait that fails fast the
+# moment the child exits (bind conflict) instead of polling the full
+# deadline against a stale listener.
+wait_for_forward() {
+  local pid=$1 base=$2 what=$3 timeout=$4
+  local deadline=$((SECONDS + timeout))
+  until forward_healthy "$pid" "$base"; do
+    if ! child_alive "$pid"; then
+      fail "the $what port-forward exited immediately (address already in use? log: $E2E_TMP)"
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;
@@ -170,7 +234,15 @@ setup_kind() {
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
     return
   fi
+  # The name must be free before this run attempts creation: a cluster that
+  # already exists belongs to someone else and is never deleted, so a
+  # collision fails loudly instead of adopt-then-cleanup.
+  if kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
+    fail "kind cluster already exists: $CLUSTER (this run did not create it)"
+  fi
   log "create kind cluster $CLUSTER"
+  # From here the cluster (even a partial one) is this run's to clean up.
+  RUN_CREATED_CLUSTER=1
   log "runner: cpus=$(nproc 2> /dev/null || echo unknown) mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2> /dev/null || echo unknown)"
   local config="$E2E_TMP/kind-$CLUSTER.yaml"
   cat > "$config" << EOF
@@ -267,7 +339,9 @@ assert_preloaded_images() {
 # Secret (user/password), so the fixture Service and Secret names are fixed
 # by the chart, not by this harness. The `quickwit` database is created at
 # first boot by POSTGRES_DB; the metastore migrations run against it later
-# and the install scenario asserts that.
+# and the install scenario asserts that. The manifest is rendered with the
+# POSTGRES_IMAGE tag actually preloaded, so an override reaches the pod (a
+# node without registry egress can never pull a replaced default).
 install_database_fixture() {
   log "install PostgreSQL fixture into $QUICKWIT_NAMESPACE"
   kind_load_image "$POSTGRES_IMAGE"
@@ -275,7 +349,9 @@ install_database_fixture() {
   # creation; helm --create-namespace later is a no-op on the same name.
   kubectl create namespace "$QUICKWIT_NAMESPACE" --dry-run=client -o yaml \
     | kubectl apply -f -
-  kubectl apply -f "$REPO_ROOT/_tests/postgres.yaml"
+  sed -e "s|image: docker.io/library/postgres:18\$|image: ${POSTGRES_IMAGE%%@*}|" \
+    "$REPO_ROOT/_tests/postgres.yaml" \
+    | kubectl apply -f -
   kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-database --timeout=300s
   wait_database_ready
 }
@@ -300,7 +376,9 @@ install_storage_fixture() {
   kind_load_image "$RUSTFS_IMAGE"
   kubectl create namespace "$QUICKWIT_NAMESPACE" --dry-run=client -o yaml \
     | kubectl apply -f -
-  kubectl apply -f "$REPO_ROOT/_tests/rustfs.yaml"
+  sed -e "s|image: docker.io/rustfs/rustfs:1.0.7\$|image: ${RUSTFS_IMAGE%%@*}|" \
+    "$REPO_ROOT/_tests/rustfs.yaml" \
+    | kubectl apply -f -
   kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-storage --timeout=300s
 }
 
@@ -462,24 +540,38 @@ template_api_ok() {
 # ---------------------------------------------------- REST scenario helpers
 
 # port_forward_indexer: forward the indexer Service to the host loopback in
-# the background and wait until the tunnel answers. Records the PID so
-# cleanup and stop_port_forwards can stop it.
+# the background and wait until the tunnel answers. Reuses the role's live
+# forward; records the PID so cleanup and stop_port_forwards can stop it.
 port_forward_indexer() {
+  if [ -n "${INDEXER_FORWARD_PID:-}" ] \
+    && forward_healthy "$INDEXER_FORWARD_PID" "$INDEXER_FORWARD_URL"; then
+    log "reuse indexer forward 127.0.0.1:$INDEXER_LOCAL_PORT -> 7280"
+    return 0
+  fi
+  stop_forward_pid "${INDEXER_FORWARD_PID:-}"
   log "port-forward indexer 127.0.0.1:$INDEXER_LOCAL_PORT -> 7280"
   kubectl -n "$QUICKWIT_NAMESPACE" port-forward svc/drycc-quickwit-indexer \
     "$INDEXER_LOCAL_PORT:7280" > "$E2E_TMP/port-forward-indexer.log" 2>&1 &
-  record_port_forward_pid $!
-  wait_for 60 curl -s -o /dev/null --max-time 5 "$INDEXER_FORWARD_URL/health/livez" \
+  INDEXER_FORWARD_PID=$!
+  record_port_forward_pid "$INDEXER_FORWARD_PID"
+  wait_for_forward "$INDEXER_FORWARD_PID" "$INDEXER_FORWARD_URL" indexer 60 \
     || fail "indexer did not become reachable at $INDEXER_FORWARD_URL (port-forward log: $E2E_TMP/port-forward-indexer.log)"
 }
 
 # port_forward_searcher: forward the searcher Service to the host loopback.
 port_forward_searcher() {
+  if [ -n "${SEARCHER_FORWARD_PID:-}" ] \
+    && forward_healthy "$SEARCHER_FORWARD_PID" "$SEARCHER_FORWARD_URL"; then
+    log "reuse searcher forward 127.0.0.1:$SEARCHER_LOCAL_PORT -> 7280"
+    return 0
+  fi
+  stop_forward_pid "${SEARCHER_FORWARD_PID:-}"
   log "port-forward searcher 127.0.0.1:$SEARCHER_LOCAL_PORT -> 7280"
   kubectl -n "$QUICKWIT_NAMESPACE" port-forward svc/drycc-quickwit-searcher \
     "$SEARCHER_LOCAL_PORT:7280" > "$E2E_TMP/port-forward-searcher.log" 2>&1 &
-  record_port_forward_pid $!
-  wait_for 60 curl -s -o /dev/null --max-time 5 "$SEARCHER_FORWARD_URL/health/livez" \
+  SEARCHER_FORWARD_PID=$!
+  record_port_forward_pid "$SEARCHER_FORWARD_PID"
+  wait_for_forward "$SEARCHER_FORWARD_PID" "$SEARCHER_FORWARD_URL" searcher 60 \
     || fail "searcher did not become reachable at $SEARCHER_FORWARD_URL (port-forward log: $E2E_TMP/port-forward-searcher.log)"
 }
 
@@ -659,6 +751,33 @@ retention_enforced() {
   [ "$now" = "$(cat "$2")" ]
 }
 
+# retention_index_uploaded <before-listing-file>: proof the retention index
+# actually added split objects after its ingest. Statuses: 0 uploaded,
+# 1 nothing new (the poll would wait forever), 2 the observation itself
+# failed (never a positive answer).
+retention_index_uploaded() {
+  local now
+  now=$(quickwit_path_listing indexes) || return 2
+  if [ "$now" != "$(cat "$1")" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# retention_weak_held <before-listing-file>: the weak retention contract —
+# the expired splits are gone (the listing is back to the pre-create set)
+# while the index metadata may linger. Statuses: 0 held, 1 not held,
+# 2 the observation failed (a storage or rclone outage must never read as
+# "splits gone").
+retention_weak_held() {
+  local now
+  now=$(quickwit_path_listing indexes) || return 2
+  if [ "$now" = "$(cat "$1")" ]; then
+    return 0
+  fi
+  return 1
+}
+
 # template_retention_period: print the stored logs template's retention
 # period (the retention scenario asserts it is untouched).
 template_retention_period() {
@@ -714,6 +833,12 @@ release_deployed() {
 FLUENTBIT_DOCS_FILE=$E2E_TMP/fluentbit-docs.ndjson
 # shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
 GRAFANA_DOCS_FILE=$E2E_TMP/grafana-docs.ndjson
+# The grafana scenario ships into its own index: within one full run,
+# ingest-search has already filled logs-e2e-<marker> with its own batch
+# under the same marker pod, and the msearch assertion pins hits.total
+# to exactly its batch.
+# shellcheck disable=SC2034  # consumed by the scenarios in quickwit-e2e.sh
+GRAFANA_INDEX=logs-grafana-$E2E_DOC_MARKER
 
 # write_fluentbit_docs <file> [count]: the document shape fluent-bit ships
 # (the chart's quickwit output: kubernetes metadata from the kubernetes
@@ -850,7 +975,10 @@ dump_diagnostics() {
 cleanup() {
   set +e
   stop_port_forwards
-  if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_REUSE:-0}" != "1" ] && [ -n "${CLUSTER:-}" ]; then
+  # Only a cluster THIS run created is deleted; a pre-existing cluster named
+  # by the environment is never touched.
+  if [ "$RUN_CREATED_CLUSTER" = "1" ] && [ "${E2E_KEEP:-0}" != "1" ] \
+    && [ "${E2E_REUSE:-0}" != "1" ] && [ -n "${CLUSTER:-}" ]; then
     # Delete only the cluster this run created; never `kind delete clusters`.
     kind delete cluster --name "$CLUSTER" --kubeconfig "${KUBECONFIG:-}" 2> /dev/null
     # Remove only a kubeconfig this harness created under $E2E_TMP; an
@@ -859,7 +987,10 @@ cleanup() {
       "$E2E_TMP"/*) rm -f "$KUBECONFIG" ;;
     esac
   fi
-  if [ "${E2E_KEEP:-0}" != "1" ] && [ -n "${E2E_TMP:-}" ]; then
+  # Only a temporary directory the harness created is removed; an externally
+  # supplied E2E_TMP belongs to the caller.
+  if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_TMP_OWNED:-0}" = "1" ] \
+    && [ -n "${E2E_TMP:-}" ]; then
     rm -rf "$E2E_TMP"
   fi
 }
