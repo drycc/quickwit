@@ -327,7 +327,7 @@ Delivered in this order, each step verified before the next:
 Full verification of both profiles on fresh disposable clusters:
 
 - **Date:** 2026-12-07
-- **Commit:** `9f9944e` (branch `feat/quickwit-e2e`); core profile also
+- **Commit:** `e7552ee` (branch `feat/quickwit-e2e`); core profile also
   covers the user-directed `fluent-bit`/`grafana` production flows
   (commit `5f6df68`, plan amendment `2ed97ae`)
 - **Runner:** 16 CPUs, 63502136 kB RAM; rootless podman on cgroup v2
@@ -346,9 +346,9 @@ Full verification of both profiles on fresh disposable clusters:
 Commands (from the repository root):
 
 ```bash
-bash _tests/test_e2e_lib.sh   # 98 passed, 0 failed
-PROFILE=core _tests/quickwit-e2e.sh     # 6/6 PASS (fresh cluster)
-PROFILE=extended _tests/quickwit-e2e.sh # 8/8 PASS (fresh cluster)
+bash _tests/test_e2e_lib.sh   # 112 passed, 0 failed (shellcheck clean)
+CODENAME=trixie PROFILE=core _tests/quickwit-e2e.sh     # 6/6 PASS (fresh cluster)
+CODENAME=trixie PROFILE=extended _tests/quickwit-e2e.sh # 8/8 PASS (fresh cluster)
 ```
 
 Scenario results: `install`, `template`, `ingest-search`, `fluent-bit`,

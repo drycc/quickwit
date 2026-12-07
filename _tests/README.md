@@ -146,9 +146,16 @@ already exists locally, it warns and proceeds with that content.
 - The wildcard `logs-e2e-*` does not match the index id `logs-e2e` in
   msearch; the controller resolves concrete index ids in production, and
   the grafana scenario pins exactly that.
-- The janitor removes expired splits (the bucket listing returns to the
-  pre-create set) while the index metadata lingers — the retention
-  scenario's weak contract is the live one.
+- Retention enforcement is observable as the janitor marking the expired
+  split `MarkedForDeletion` (and removing the metastore record) via the
+  splits API; the physical S3 object is removed only after
+  `QW_SPLIT_DELETION_GRACE_PERIOD_SECS` (default 1920s = 32 minutes);
+  the janitor's retention executor loads its index list at janitor STARTUP
+  only, so the scenario restarts the janitor after creating the index;
+  API-created indexes do NOT inherit `default_index_root_uri` — the
+  retention index pins `index_uri` to `s3://quickwit/indexes/<id>`;
+  the strict doc mapping silently rejects undeclared fields at HTTP 200;
+  the retention schedule accepts a 6-field cron (`0 * * * * *`).
 - The index config rejects `indexing_settings.timestamp_field`; the
   timestamp field lives on the doc mapping and must be `fast` for
   retention pruning.
@@ -213,8 +220,8 @@ failure artifacts under `$E2E_TMP/diagnostics` before exiting.
 ### Verification evidence
 
 Full verification of both profiles on fresh disposable clusters (2026-12-07,
-commit `9f9944e`, kind v0.33.0 / node v1.37.0, podman 5.8.1, helm v4.2.0,
-kubectl v1.36.1): `bash _tests/test_e2e_lib.sh` → 98 passed 0 failed;
+commit `e7552ee`, kind v0.33.0 / node v1.37.0, podman 5.8.1, helm v4.2.0,
+kubectl v1.36.1): `bash _tests/test_e2e_lib.sh` → 112 passed 0 failed;
 `PROFILE=core` → 6/6 PASS; `PROFILE=extended` → 8/8 PASS. The full evidence
 record, the live-verified 0.9.3 semantics, and the host-quota observations
 live in `docs/specs/2026-12-07-quickwit-e2e-design.md` §13.
