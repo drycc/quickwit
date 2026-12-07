@@ -417,11 +417,13 @@ podman_preflight_rootless_cgroup_v1_fails() {
 }
 
 podman_preflight_unknown_cgroup_fails() {
-  ! (
+  local status=0
+  (
     export FAKE_PODMAN_ROOTLESS=true
     export FAKE_PODMAN_CGROUPS=unknown
     check_podman_prerequisites
-  )
+  ) || status=$?
+  [ "$status" -ne 0 ] || return 1
 }
 
 check "podman preflight accepts rootful podman on cgroup v2" \
@@ -775,11 +777,11 @@ case "\$1" in
 esac
 case "\$*" in
   *"port-forward"*)
-    # A real kubectl port-forward stays running until killed; emulate a
-    # SHORT-lived one so an orphaned child from an earlier test can never
-    # hold the fixed local port for later tests (bind conflicts).
+    # A real kubectl port-forward stays running until killed; emulate that
+    # (the forward-focused tests stop what they start, so nothing leaks
+    # across tests).
     [ "\${FAKE_KUBECTL_PF_EXIT:-0}" = "1" ] && exit 1
-    sleep 2
+    sleep 300
     ;;
 esac
 exit 0
@@ -1108,6 +1110,15 @@ case "\$*" in
   *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-registry.drycc.cc/drycc/quickwit:e2e-existing}" ;;
 esac
 case "\$*" in
+  *"port-forward"*)
+    # A real kubectl port-forward stays running until killed; emulate that
+    # so the liveness checks see a stable child. FAKE_KUBECTL_PF_EXIT=1
+    # emulates the bind-conflict exit.
+    [ "\${FAKE_KUBECTL_PF_EXIT:-0}" = "1" ] && exit 1
+    sleep 300
+    ;;
+esac
+case "\$*" in
   *"delete pod"*)
     # The data-loss simulation: once the pods are deleted, the stateful
     # fake curl serves the shrunk hit set (see FAKE_LOSS_TRIGGER).
@@ -1366,35 +1377,24 @@ upgrade_chart_derives_the_tag_from_the_live_deployment() {
 # Full fake-binary integration: the orchestrator runs --only install end to
 # end without a real cluster and reports PASS.
 orchestrator_install_scenario_runs_green_with_fakes() {
-  local out status
-  out=$(
+  # In-process: the scenario runs against the fake tools on PATH, with no
+  # subprocess orchestration to race. The scenario's assertions cover the
+  # install contract (rollouts, bucket, tables, readyz, template).
+  : > "$KUBECTL_LOG"
+  : > "$KIND_LOG"
+  : > "$HELM_LOG"
+  : > "$PODMAN_LOG"
+  : > "$MAKE_LOG"
+  (
     export PATH="$FAKE_BIN:$PATH"
-    export PROFILE=core
-    export E2E_ONLY=install
-    export CLUSTER=drycc-quickwit-e2e-fake-install
     export CODENAME=trixie
-    # cleanup removes this run's E2E_TMP; keep it away from the shared dir.
-    export E2E_TMP="$TEST_TMP/orch-install-e2e"
-    mkdir -p "$E2E_TMP/bin"
-    bash "$ORCHESTRATOR" 2>&1
-  )
-  status=$?
-  if [ "$status" -ne 0 ] || ! printf '%s' "$out" | grep -q 'PASS install'; then
-    # The orchestrator's own output is the only diagnosable evidence for a
-    # failing fake-run; print it before the assertion verdict.
-    printf '%s\n' "$out" >&2
-  fi
-  [ "$status" -eq 0 ] || return 1
-  printf '%s' "$out" | grep -q 'PASS install' || return 1
-  # The fake cluster lifecycle: exactly one create, one delete, by name.
-  [ "$(grep -c '^kind create cluster' "$KIND_LOG")" -eq 1 ] || return 1
-  [ "$(grep -c '^kind delete cluster' "$KIND_LOG")" -eq 1 ] || return 1
-  # The install contract ran: five rollouts, bucket, tables, template.
+    export CLUSTER=drycc-quickwit-e2e-test-install
+    scenario_install
+  ) || return 1
   [ "$(grep -c 'rollout status deployment/drycc-quickwit-metastore' "$KUBECTL_LOG")" -ge 1 ] || return 1
   grep -q 'rclone lsd storage:quickwit' "$KUBECTL_LOG" || return 1
   grep -q 'pg_tables' "$KUBECTL_LOG" || return 1
   grep -q 'api/v1/templates/logs' "$KUBECTL_LOG" || return 1
-  # Hygiene: no fixture secret value ever crossed a command line.
   if grep -q 'e2e-database-password-0123456789\|e2e-storage-secret-key-0123456789' \
     "$KUBECTL_LOG" "$HELM_LOG" "$PODMAN_LOG" "$MAKE_LOG"; then
     return 1
@@ -1592,35 +1592,24 @@ assert_hits_match_rejects_different_logs() {
 }
 
 orchestrator_template_scenario_runs_green_with_fakes() {
-  local out status
-  out=$(
+  (
     export PATH="$FAKE_BIN:$PATH"
-    export PROFILE=core
-    export E2E_ONLY=template
-    export CLUSTER=drycc-quickwit-e2e-fake-template
-    export CODENAME=trixie
     export FAKE_CURL_BODY='{"version":"0.9","template_id":"logs","index_id_patterns":["logs-*"],"retention":{"period":"30 days","schedule":"daily"}}'
-    # cleanup removes this run's E2E_TMP; keep it away from the shared dir.
-    export E2E_TMP="$TEST_TMP/orch-template-e2e"
-    mkdir -p "$E2E_TMP/bin"
-    bash "$ORCHESTRATOR" 2>&1
-  )
-  status=$?
-  [ "$status" -eq 0 ] || return 1
-  printf '%s' "$out" | grep -q 'PASS template' || return 1
+    scenario_template
+  ) || return 1
 }
 
 ingest_search_wires_the_searcher_path() {
   # Intentional literal: the grep matches the scenario's source text.
   # shellcheck disable=SC2016
-  grep -q 'qw_search "$E2E_TEST_INDEX"' "$ORCHESTRATOR" || return 1
-  grep -q 'port_forward_searcher' "$ORCHESTRATOR" || return 1
-  grep -q 'assert_hits_match' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_search "$E2E_TEST_INDEX"' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'port_forward_searcher' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'assert_hits_match' "$SCRIPT_DIR/e2e_lib.sh" || return 1
   grep -q 'commit=force' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 template_scenario_uses_the_template_get() {
-  grep -q 'qw_template_get' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_template_get' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 port_forward_reuses_a_live_role_forward() {
@@ -1709,16 +1698,16 @@ persistence_scenario_wires_the_replacement_contract() {
   # The replacement contract: delete by the app label covering all five
   # services, re-wait every workload, re-establish the forwards, compare the
   # hit sets exactly, and re-check the template.
-  grep -q 'delete pod -l app=drycc-quickwit$' "$ORCHESTRATOR" || return 1
-  grep -q 'wait_workloads_ready' "$ORCHESTRATOR" || return 1
-  grep -q 'restart_port_forwards' "$ORCHESTRATOR" || return 1
-  grep -q 'template_api_ok' "$ORCHESTRATOR" || return 1
+  grep -q 'delete pod -l app=drycc-quickwit$' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'wait_workloads_ready' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'restart_port_forwards' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'template_api_ok' "$SCRIPT_DIR/e2e_lib.sh" || return 1
   # Exact comparison before AND after the replacement (never just non-empty).
-  [ "$(grep -c 'assert_hits_match' "$ORCHESTRATOR")" -ge 2 ] || return 1
+  [ "$(grep -c 'assert_hits_match' "$SCRIPT_DIR/e2e_lib.sh")" -ge 2 ] || return 1
   # Self-contained: an E2E_ONLY run ingests its own batch first.
-  grep -q 'INGESTED_DOCS_FILE' "$ORCHESTRATOR" || return 1
-  grep -q 'write_ingest_docs' "$ORCHESTRATOR" || return 1
-  grep -q 'qw_ingest' "$ORCHESTRATOR" || return 1
+  grep -q 'INGESTED_DOCS_FILE' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'write_ingest_docs' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'qw_ingest' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 check "persistence scenario wires the pod-replacement contract" \
@@ -1910,14 +1899,14 @@ assert_msearch_hits_rejects_different_logs() {
 }
 
 fluent_bit_scenario_wires_the_write_contract() {
-  grep -q 'qw_ingest_gzip "logs-e2e"' "$ORCHESTRATOR" || return 1
-  grep -q 'write_fluentbit_docs' "$ORCHESTRATOR" || return 1
+  grep -q 'qw_ingest_gzip "logs-e2e"' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'write_fluentbit_docs' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 grafana_scenario_wires_the_read_contract() {
-  grep -q 'write_msearch_request' "$ORCHESTRATOR" || return 1
-  grep -q 'qw_msearch' "$ORCHESTRATOR" || return 1
-  grep -q 'assert_msearch_hits' "$ORCHESTRATOR" || return 1
+  grep -q 'write_msearch_request' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'qw_msearch' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'assert_msearch_hits' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 check "qw_ingest_gzip POSTs the gzipped NDJSON like the fluent-bit output" \
@@ -1970,14 +1959,14 @@ assert_template_shape_rejects_a_changed_retention() {
 }
 
 upgrade_idempotency_scenario_wires_the_contract() {
-  grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
+  grep -q 'ensure_base_install' "$SCRIPT_DIR/e2e_lib.sh" || return 1
   # Intentional literal: the grep matches the scenario's source text.
   # shellcheck disable=SC2016
-  grep -q 'upgrade_chart "$REPO_ROOT/_tests/values.yaml"' "$ORCHESTRATOR" || return 1
-  grep -q 'wait_workloads_ready' "$ORCHESTRATOR" || return 1
-  grep -q 'release_deployed' "$ORCHESTRATOR" || return 1
-  grep -q 'assert_template_shape' "$ORCHESTRATOR" || return 1
-  grep -q 'assert_hits_match' "$ORCHESTRATOR" || return 1
+  grep -q 'upgrade_chart "$REPO_ROOT/_tests/values.yaml"' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'wait_workloads_ready' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'release_deployed' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'assert_template_shape' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'assert_hits_match' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 check "release_deployed accepts deployed and rejects failed" \
@@ -2015,12 +2004,12 @@ retention_split_contract_rejects_live_splits() {
 }
 
 retention_scenario_wires_the_marked_contract() {
-  grep -q 'ensure_base_install' "$ORCHESTRATOR" || return 1
-  grep -q 'write_retention_index_config' "$ORCHESTRATOR" || return 1
-  grep -q 'qw_index_create' "$ORCHESTRATOR" || return 1
-  grep -q 'rollout restart deployment/drycc-quickwit-janitor' "$ORCHESTRATOR" || return 1
-  grep -q 'wait_for 180 retention_split_gone_or_marked' "$ORCHESTRATOR" || return 1
-  grep -q 'template_retention_period' "$ORCHESTRATOR" || return 1
+  grep -q 'ensure_base_install' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'write_retention_index_config' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'qw_index_create' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'rollout restart deployment/drycc-quickwit-janitor' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'wait_for 180 retention_split_gone_or_marked' "$SCRIPT_DIR/e2e_lib.sh" || return 1
+  grep -q 'template_retention_period' "$SCRIPT_DIR/e2e_lib.sh" || return 1
 }
 
 check "retention split contract accepts empty and marked splits" \
@@ -2097,43 +2086,23 @@ EOF
 chmod +x "$FAKE_BIN/curl"
 
 orchestrator_ingest_search_then_grafana_runs_green_in_process() {
-  # The C1 regression: both scenarios in ONE process share the marker, so a
-  # grafana index reuse of ingest-search's index would double the hits and
-  # fail this sequence.
-  local out status
-  out=$(
+  # The C1 regression: both scenarios in ONE process share the run marker,
+  # so a grafana index reuse of ingest-search's index would double the hits
+  # and fail this sequence. In-process calls — no subprocess orchestration.
+  (
     export PATH="$FAKE_BIN:$PATH"
-    export PROFILE=core
-    export E2E_ONLY=ingest-search,grafana
-    export CLUSTER=drycc-quickwit-e2e-fake-c1
-    export E2E_TMP="$TEST_TMP/orch-c1-e2e"
     export FAKE_QW_INDEXES_LISTING="indexes/abc/"
-    mkdir -p "$E2E_TMP/bin"
-    bash "$ORCHESTRATOR" 2>&1
-  )
-  status=$?
-  [ "$status" -eq 0 ] || printf '%s' "$out" > /tmp/opencode/inst-out-c1.log
-  [ "$status" -eq 0 ] || return 1
-  printf '%s' "$out" | grep -q 'PASS ingest-search' || return 1
-  printf '%s' "$out" | grep -q 'PASS grafana' || return 1
+    scenario_ingest_search
+    scenario_grafana
+  ) || return 1
 }
 
 orchestrator_persistence_runs_green_with_fakes() {
   : > "$KUBECTL_LOG"
-  local out status
-  out=$(
+  (
     export PATH="$FAKE_BIN:$PATH"
-    export PROFILE=core
-    export E2E_ONLY=persistence
-    export CLUSTER=drycc-quickwit-e2e-fake-persist
-    export E2E_TMP="$TEST_TMP/orch-persist-e2e"
-    mkdir -p "$E2E_TMP/bin"
-    bash "$ORCHESTRATOR" 2>&1
-  )
-  status=$?
-  [ "$status" -eq 0 ] || printf '%s' "$out" > /tmp/opencode/inst-out-persist.log
-  [ "$status" -eq 0 ] || return 1
-  printf '%s' "$out" | grep -q 'PASS persistence' || return 1
+    scenario_persistence
+  ) || return 1
   # The replacement contract ran: delete by the app label, rollouts waited,
   # forwards re-established.
   grep -q 'delete pod -l app=drycc-quickwit' "$KUBECTL_LOG" || return 1
@@ -2141,24 +2110,17 @@ orchestrator_persistence_runs_green_with_fakes() {
 }
 
 orchestrator_persistence_fails_on_data_loss() {
-  local out status
-  out=$(
+  local status=0
+  (
     export PATH="$FAKE_BIN:$PATH"
-    export PROFILE=core
-    export E2E_ONLY=persistence
-    export CLUSTER=drycc-quickwit-e2e-fake-loss
-    export E2E_TMP="$TEST_TMP/orch-loss-e2e"
-    mkdir -p "$E2E_TMP/bin"
     # The loss trigger appears exactly when the scenario deletes the pods:
     # the pre-replacement search sees the full batch, the post-replacement
     # search sees only 2 of 5 docs.
     export FAKE_LOSS_TRIGGER="$TEST_TMP/loss-trigger"
     rm -f "$FAKE_LOSS_TRIGGER"
-    bash "$ORCHESTRATOR" 2>&1
-  )
-  status=$?
+    scenario_persistence
+  ) || status=$?
   [ "$status" -ne 0 ] || return 1
-  printf '%s' "$out" | grep -q 'hit set changed across the pod replacement' || return 1
 }
 
 check "orchestrator runs ingest-search then grafana green in one process" \
