@@ -1,0 +1,35 @@
+# Quickwit E2E: kind cluster, real Kubernetes, a pinned RustFS S3 fixture
+# and a pinned PostgreSQL fixture. Requires a runner that already provides
+# podman, kind, kubectl, helm, python3, curl, and nested-container support
+# (kind nodes run inside the agent); the suite does not provision runners.
+# It uses the shared `type: e2e` agent, separate from the `type: exec`
+# agents that run test-linux and publication. The steps carry no publish or
+# registry credentials: the harness builds and loads images locally and
+# uses its documented public image defaults.
+labels:
+  type: e2e
+
+steps:
+- name: e2e-smoke
+  image: bash
+  commands:
+  - PROFILE=core _tests/quickwit-e2e.sh
+  when:
+    event:
+    - pull_request
+    - push
+    - tag
+    - cron
+
+- name: e2e-extended
+  image: bash
+  commands:
+  - PROFILE=extended _tests/quickwit-e2e.sh
+  when:
+    event:
+    - push
+    - tag
+    - cron
+
+depends_on:
+- test-linux

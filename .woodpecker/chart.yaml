@@ -31,3 +31,4 @@ steps:
 
 depends_on:
 - manifest
+- e2e-linux
