@@ -296,9 +296,12 @@ scenario_retention() {
   # rescan after indexes are created later). Restarting the janitor makes
   # the executor load the index and schedule its every-minute evaluation.
   kubectl -n "$QUICKWIT_NAMESPACE" rollout restart deployment/drycc-quickwit-janitor
-  kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-quickwit-janitor --timeout=120s
+  # The janitor's startupProbe delays readiness (initialDelaySeconds: 120);
+  # give the rollout and the pod-level wait the same 300s bound the
+  # workloads get.
+  kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-quickwit-janitor --timeout=300s
   kubectl -n "$QUICKWIT_NAMESPACE" wait --for=condition=Ready \
-    pod -l component=drycc-quickwit-janitor --timeout=120s > /dev/null
+    pod -l component=drycc-quickwit-janitor --timeout=300s > /dev/null
 
   log "wait for the janitor to mark the expired split (bounded 180s)"
   # quickwit 0.9.3: the janitor's retention executor evaluates the index per
