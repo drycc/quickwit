@@ -679,7 +679,7 @@ if seen != expected:
 # ---------------------------------------------------- retention helpers
 
 # write_retention_index_config <file> <index-id>: the minimal strict index
-# config with a 1-second retention — expired within a janitor cycle. The
+# config with a 1-minute retention — expired within a janitor cycle. The
 # index_uri is derived from default_index_root_uri (s3://quickwit/indexes),
 # so the expired splits land in the same RustFS bucket.
 write_retention_index_config() {
@@ -697,7 +697,7 @@ write_retention_index_config() {
     "timestamp_field": "timestamp"
   },
   "retention": {
-    "period": "1 second",
+    "period": "1 minute",
     "schedule": "hourly"
   }
 }

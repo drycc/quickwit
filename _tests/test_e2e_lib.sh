@@ -1727,7 +1727,7 @@ write_retention_index_config_pins_short_retention() {
   local file="$E2E_TMP/retention-cfg.json"
   write_retention_index_config "$file" "logs-retention-test"
   grep -q '"index_id": *"logs-retention-test"' "$file" || return 1
-  grep -q '"period": *"1 second"' "$file" || return 1
+  grep -q '"period": *"1 minute"' "$file" || return 1
   grep -q '"timestamp_field": *"timestamp"' "$file" || return 1
   grep -q '"input_formats": *\["unix_timestamp"\]' "$file" || return 1
   # Retention prunes by timestamp range, which requires a fast field

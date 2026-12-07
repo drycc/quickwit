@@ -56,7 +56,7 @@ the port-forwards, and assert the hit set is identical to the captured one
 the template still answers. Self-contained: an `E2E_ONLY` run ingests its
 own batch first.
 
-`retention` (extended): create a dedicated index with a 1-second retention
+`retention` (extended): create a dedicated index with a 1-minute retention
 and one doc, and bounded-wait (180s) for the janitor. The strong contract
 requires the index metadata gone (404) AND the bucket's `indexes/` listing
 back to the pre-create capture; the weaker contract (splits removed while

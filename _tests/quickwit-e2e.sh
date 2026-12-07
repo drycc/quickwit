@@ -94,7 +94,7 @@ EOF
 #                    shaped response carrying the batch in _source.
 #   persistence      replace every quickwit pod and prove the hit set is
 #                    unchanged (metadata from PostgreSQL, splits from RustFS).
-#   retention        (extended) create an index with a 1-second retention,
+#   retention        (extended) create an index with a 1-minute retention,
 #                    and prove the janitor removes the expired data while the
 #                    `logs` template retention is untouched.
 #   upgrade-idempotency
@@ -261,7 +261,7 @@ scenario_persistence() {
 }
 
 # scenario_retention: the janitor enforces retention end to end. A dedicated
-# index with a 1-second retention expires within one janitor cycle; the
+# index with a 1-minute retention expires within one janitor cycle; the
 # strong contract (verified live against 0.9.3) is that the janitor removes
 # BOTH the index metadata and its split objects, so the poll requires index
 # 404 AND an empty indexes/<uid> listing. Self-contained: ensure_base_install
@@ -274,7 +274,7 @@ scenario_retention() {
   local index_id=logs-retention-$E2E_DOC_MARKER
   local config="$E2E_TMP/retention-index.json"
   write_retention_index_config "$config" "$index_id"
-  log "create $index_id with a 1-second retention"
+  log "create $index_id with a 1-minute retention"
   # Capture the bucket's indexes/ listing before the create: the janitor's
   # work is proven by the listing returning to exactly this set (0.9.3
   # metadata carries no uid, so there is no per-index prefix to poll).
@@ -289,12 +289,17 @@ scenario_retention() {
   qw_ingest "$index_id" "$ndjson" || fail "retention doc ingest failed"
 
   log "assert the batch actually landed in the bucket before waiting"
-  local upload_status=0
-  retention_index_uploaded "$E2E_TMP/indexes-before" || upload_status=$?
-  if [ "$upload_status" -eq 2 ]; then
-    fail "could not list storage:quickwit/indexes after the ingest"
-  elif [ "$upload_status" -eq 1 ]; then
-    fail "the retention index added no split objects to the bucket"
+  # commit=force commits the split metadata, but the split UPLOAD to the
+  # bucket is asynchronous — bounded-wait for it instead of asserting
+  # immediately.
+  if ! wait_for 120 retention_index_uploaded "$E2E_TMP/indexes-before"; then
+    local upload_status=0
+    retention_index_uploaded "$E2E_TMP/indexes-before" || upload_status=$?
+    if [ "$upload_status" -eq 2 ]; then
+      fail "could not list storage:quickwit/indexes after the ingest"
+    elif [ "$upload_status" -eq 1 ]; then
+      fail "the retention index added no split objects to the bucket"
+    fi
   fi
 
   log "wait for the janitor to enforce the retention (bounded 180s)"
