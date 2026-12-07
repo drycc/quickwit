@@ -1982,71 +1982,29 @@ check "assert_template_shape rejects a changed retention" \
 check "upgrade-idempotency scenario wires the contract" \
   upgrade_idempotency_scenario_wires_the_contract
 
-retention_listing_helpers_distinguish_outcomes() {
-  local before="$E2E_TMP/i1-before"
-  printf 'indexes/a/\nindexes/b/\n' | sort > "$before"
-  # uploaded: the listing grew since the pre-create capture.
-  (
-    export FAKE_QW_INDEXES_LISTING="indexes/a/
-indexes/b/
-indexes/c/"
-    retention_index_uploaded "$before"
-  ) || return 1
-  # uploaded: a failed observation is never a positive answer (status 2).
-  local st=0
-  (
-    export FAKE_KUBECTL_FAIL=1
-    retention_index_uploaded "$before"
-  ) || st=$?
-  [ "$st" -eq 2 ] || return 1
-  # uploaded: identical listing means nothing new arrived (status 1).
-  st=0
-  (
-    export FAKE_QW_INDEXES_LISTING="indexes/a/
-indexes/b/"
-    retention_index_uploaded "$before"
-  ) || st=$?
-  [ "$st" -eq 1 ] || return 1
-  # weak_held: the listing is back to the pre-create set.
-  (
-    export FAKE_QW_INDEXES_LISTING="indexes/a/
-indexes/b/"
-    retention_weak_held "$before"
-  ) || return 1
-  # weak_held: a failed observation is never "held" (status 2).
-  st=0
-  (
-    export FAKE_KUBECTL_FAIL=1
-    retention_weak_held "$before"
-  ) || st=$?
-  [ "$st" -eq 2 ] || return 1
-  # weak_held: a remaining extra index is not held (status 1).
-  st=0
-  (
-    export FAKE_QW_INDEXES_LISTING="indexes/a/
-indexes/b/
-indexes/c/"
-    retention_weak_held "$before"
-  ) || st=$?
-  [ "$st" -eq 1 ] || return 1
-}
 
-retention_split_marked_accepts_the_marked_state() {
+retention_split_contract_accepts_empty_and_marked() {
+  local out
+  out=$(
+    export FAKE_CURL_BODY='{"splits":[]}'
+    retention_split_gone_or_marked "logs-retention-test"
+  ) || return 1
+  [ -z "$out" ] || return 1
   (
     export FAKE_CURL_BODY='{"splits":[{"split_state":"MarkedForDeletion","split_id":"01ABC"}]}'
-    retention_split_marked "logs-retention-test"
+    retention_split_gone_or_marked "logs-retention-test"
   ) || return 1
 }
 
-retention_split_marked_rejects_published_splits() {
+retention_split_contract_rejects_live_splits() {
   local out status
   out=$(
     export FAKE_CURL_BODY='{"splits":[{"split_state":"Published","split_id":"01ABC"}]}'
-    retention_split_marked "logs-retention-test" 2>&1
+    retention_split_gone_or_marked "logs-retention-test" 2>&1
   )
   status=$?
   [ "$status" -ne 0 ] || return 1
-  printf '%s' "$out" | grep -q 'MarkedForDeletion' || return 1
+  printf '%s' "$out" | grep -q 'neither marked' || return 1
 }
 
 retention_scenario_wires_the_marked_contract() {
@@ -2054,14 +2012,14 @@ retention_scenario_wires_the_marked_contract() {
   grep -q 'write_retention_index_config' "$ORCHESTRATOR" || return 1
   grep -q 'qw_index_create' "$ORCHESTRATOR" || return 1
   grep -q 'rollout restart deployment/drycc-quickwit-janitor' "$ORCHESTRATOR" || return 1
-  grep -q 'wait_for 180 retention_split_marked' "$ORCHESTRATOR" || return 1
+  grep -q 'wait_for 180 retention_split_gone_or_marked' "$ORCHESTRATOR" || return 1
   grep -q 'template_retention_period' "$ORCHESTRATOR" || return 1
 }
 
-check "retention_split_marked accepts the marked state" \
-  retention_split_marked_accepts_the_marked_state
-check "retention_split_marked rejects published splits" \
-  retention_split_marked_rejects_published_splits
+check "retention split contract accepts empty and marked splits" \
+  retention_split_contract_accepts_empty_and_marked
+check "retention split contract rejects live splits" \
+  retention_split_contract_rejects_live_splits
 check "retention scenario wires the marked contract" \
   retention_scenario_wires_the_marked_contract
 

@@ -365,10 +365,20 @@ Live-verified 0.9.3 semantics recorded during implementation (also in
 - the searcher serves ES-compatible `_elastic/_msearch` with grafana-shaped
   requests; quickwit search hits carry top-level `log`/`kubernetes.*`;
 - the wildcard `logs-x-*` does not match the index id `logs-x` in msearch;
-- the janitor removes expired splits while the index metadata lingers —
-  the retention scenario's weak contract is the live one;
+- retention enforcement is observable as the janitor marking the expired
+  split `MarkedForDeletion` (and removing the metastore record) via the
+  splits API; the physical S3 object is removed only after
+  `QW_SPLIT_DELETION_GRACE_PERIOD_SECS` (default 1920s = 32 minutes);
+  the janitor's retention executor loads its index list at janitor STARTUP
+  only, so the scenario restarts the janitor after creating the index;
+  API-created indexes do NOT inherit `default_index_root_uri` — the
+  retention index pins `index_uri` to `s3://quickwit/indexes/<id>`;
+  the strict doc mapping silently rejects undeclared fields at HTTP 200;
+  the retention schedule accepts a 6-field cron (`0 * * * * *`);
 - the index config rejects `indexing_settings.timestamp_field`; the
-  timestamp field lives on the doc mapping and must be `fast`.
+  timestamp field lives on the doc mapping and must be `fast`;
+- `CODENAME` is never defaulted in the harness: it is injected by
+  Woodpecker (`from_secret: codename`) and must be exported by the caller.
 
 Observations recorded during implementation:
 

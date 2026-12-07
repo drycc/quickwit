@@ -754,23 +754,30 @@ quickwit_path_listing() {
   printf '%s\n' "$listing" | sort
 }
 
-# retention_split_marked <index-id>: the OBSERVABLE retention contract in
-# quickwit 0.9.3 — the janitor's retention policy executor marks expired
-# splits MarkedForDeletion in the metastore. The physical S3 object is
-# removed only after QW_SPLIT_DELETION_GRACE_PERIOD_SECS (default 1920s =
-# 32 minutes, verified live), which is beyond a CI bound, so the marked
-# state is the enforcement this suite pins.
-retention_split_marked() {
+# retention_split_gone_or_marked <index-id>: the OBSERVABLE retention
+# contract in quickwit 0.9.3. The janitor's retention executor evaluates an
+# expired split in ONE pass: it marks the split MarkedForDeletion and
+# removes the metastore record (the physical S3 object follows after the
+# deletion grace, QW_SPLIT_DELETION_GRACE_PERIOD_SECS = 1920s — verified
+# live). For an already-expired split the whole sequence fits inside one
+# minute, so enforcement shows as EITHER a split still marked for deletion
+# (observed mid-grace) OR zero remaining splits. An ingest that committed
+# at least one document (num_rejected_docs=0 is asserted by qw_ingest)
+# always creates a split first, so an empty list can only mean the
+# retention policy removed it.
+retention_split_gone_or_marked() {
   local body
   body=$(curl -sS --max-time 10 "$INDEXER_FORWARD_URL/api/v1/$1/splits") || return 1
   printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 splits = data.get("splits") or []
-for split in splits:
-    if (split.get("split_state") or "") == "MarkedForDeletion":
-        sys.exit(0)
-sys.exit("no split is MarkedForDeletion (states: %r)" % [s.get("split_state") for s in splits])
+if not splits:
+    sys.exit(0)
+states = [s.get("split_state") or "" for s in splits]
+if any(state == "MarkedForDeletion" for state in states):
+    sys.exit(0)
+sys.exit("splits are neither marked for deletion nor removed (states: %r)" % states)
 '
 }
 

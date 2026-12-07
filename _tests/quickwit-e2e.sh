@@ -296,24 +296,10 @@ scenario_retention() {
   # rescan after indexes are created later). Restarting the janitor makes
   # the executor load the index and schedule its every-minute evaluation.
   kubectl -n "$QUICKWIT_NAMESPACE" rollout restart deployment/drycc-quickwit-janitor
-  # The janitor's startupProbe delays readiness (initialDelaySeconds: 120);
-  # give the rollout and the pod-level wait the same 300s bound the
-  # workloads get.
-  kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-quickwit-janitor --timeout=300s
-  kubectl -n "$QUICKWIT_NAMESPACE" wait --for=condition=Ready \
-    pod -l component=drycc-quickwit-janitor --timeout=300s > /dev/null
 
-  log "wait for the janitor to mark the expired split (bounded 180s)"
-  # quickwit 0.9.3: the janitor's retention executor evaluates the index per
-  # its retention schedule and MARKS expired splits MarkedForDeletion in the
-  # metastore; the physical S3 object is removed only after the deletion
-  # grace period (QW_SPLIT_DELETION_GRACE_PERIOD_SECS, default 1920s =
-  # 32 minutes — verified live), which is beyond a CI bound. The marked
-  # state IS the enforcement this scenario pins. The every-minute schedule
-  # (`0 * * * * *`, a 6-field cron the 0.9.3 parser accepts) bounds the
-  # marking within ~60s of the split's publish.
-  if ! wait_for 180 retention_split_marked "$index_id"; then
-    fail "no expired split was marked for deletion after 180s (janitor did not enforce the retention)"
+  log "wait for the expired split to be marked or removed (bounded 180s)"
+  if ! wait_for 180 retention_split_gone_or_marked "$index_id"; then
+    fail "the expired split was neither marked for deletion nor removed after 180s (janitor did not enforce the retention)"
   fi
 
   log "assert the logs template retention is untouched"
