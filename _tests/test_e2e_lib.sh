@@ -88,8 +88,10 @@ EOF
 cat > "$FAKE_BIN/helm" << EOF
 #!/usr/bin/env bash
 printf 'helm %s\n' "\$*" >> "$HELM_LOG"
-case "\$1:\$2" in
-  version:--short) printf '%s\n' "\${FAKE_HELM_VERSION:-v3.22.1+g0646808}" ;;
+case "\$1" in
+  version)
+    [ "\$2" = "--short" ] && printf '%s\n' "\${FAKE_HELM_VERSION:-v3.22.1+g0646808}" ;;
+  status) exit "\${FAKE_HELM_STATUS:-0}" ;;
 esac
 exit 0
 EOF
@@ -649,7 +651,7 @@ case "\$1" in
       if [ "\$prev" = "-o" ]; then printf 'archive' > "\$a"; fi
       prev="\$a"
     done ;;
-  exec) [ "\$3" = "crictl" ] && printf 'IMAGE  TAG  SIZE\ndocker.io/library/postgres  18  10MB\nregistry.drycc.cc/drycc/quickwit  e2e-test  20MB\n' ;;
+  exec) [ "\$3" = "crictl" ] && printf 'IMAGE  TAG  SIZE\ndocker.io/library/postgres  18  10MB\ndocker.io/rustfs/rustfs  1.0.7  15MB\nregistry.drycc.cc/drycc/quickwit  %s  20MB\nregistry.drycc.cc/drycc/python-dev  latest  5MB\n' "\$(cat "$TEST_TMP/last-qw-version" 2>/dev/null || printf e2e-test)" ;;
 esac
 exit 0
 EOF
@@ -873,6 +875,318 @@ check "install_storage_fixture preloads, applies, waits rollout" \
   install_storage_fixture_wires_the_full_path
 check "rustfs.yaml wires the chart's storage-creds contract without bucket creation" \
   rustfs_yaml_wires_the_chart_contract
+
+# ------------------------------------------- chart install scenario (Task 4)
+
+# Extend the fake kubectl with canned in-pod command output (health checks,
+# template API, pg_tables count, bucket listing, printenv) and a live-image
+# jsonpath for upgrade_chart.
+cat > "$FAKE_BIN/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$KUBECTL_LOG"
+[ "\${FAKE_KUBECTL_FAIL:-0}" = "1" ] && exit 1
+# Patterns match the joined arguments: kubectl calls in this suite are
+# namespaced (kubectl -n ns exec ...), so the subcommand is never the first
+# argument.
+case "\$*" in
+  "version --client"*) printf 'Client Version: v1.36.1\n' ;;
+  *"health/readyz"*) printf '%s\n' "\${FAKE_QW_HEALTH:-200}" ;;
+  *"api/v1/templates/logs"*) printf '%s\n' "\${FAKE_QW_TEMPLATE_STATUS:-200}" ;;
+  *"pg_tables"*) printf '%s\n' "\${FAKE_QW_TABLES:-7}" ;;
+  *"rclone lsd storage:quickwit"*) [ "\${FAKE_QW_BUCKET:-1}" = "1" ] || exit 1 ;;
+  *"printenv POSTGRES_USER"*) printf 'e2e-quickwit\n' ;;
+  *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-registry.drycc.cc/drycc/quickwit:e2e-existing}" ;;
+esac
+exit 0
+EOF
+
+# A fake make records the build invocation without building anything; it
+# also records the VERSION= value so the fake crictl listing can include the
+# exact image tag build_and_load just "built" (make runs before the crictl
+# assertion inside build_and_load).
+MAKE_LOG="$TEST_TMP/make.log"
+cat > "$FAKE_BIN/make" << EOF
+#!/usr/bin/env bash
+printf 'make %s\n' "\$*" >> "$MAKE_LOG"
+for a in "\$@"; do
+  case "\$a" in
+    VERSION=*) printf '%s' "\${a#VERSION=}" > "$TEST_TMP/last-qw-version" ;;
+  esac
+done
+exit 0
+EOF
+chmod +x "$FAKE_BIN/kubectl" "$FAKE_BIN/make"
+
+QW_TAG=e2e-0000000-1700000000
+
+build_and_load_builds_and_preloads_four_images() {
+  : > "$MAKE_LOG"
+  : > "$PODMAN_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-build
+    export VERSION=$QW_TAG
+    build_and_load
+  ) || return 1
+  grep -q "^make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$QW_TAG CODENAME=trixie\$" "$MAKE_LOG" || return 1
+  # All four images are saved and loaded.
+  local saves
+  saves=$(grep -c '^podman save ' "$PODMAN_LOG")
+  [ "$saves" -eq 4 ] || return 1
+  grep -q "save .*registry.drycc.cc_drycc_quickwit_$QW_TAG" "$PODMAN_LOG" || return 1
+  grep -q 'save .*registry.drycc.cc_drycc_python-dev_latest' "$PODMAN_LOG" || return 1
+  grep -q 'save .*docker.io_rustfs_rustfs_1.0.7' "$PODMAN_LOG" || return 1
+  grep -q 'save .*docker.io_library_postgres_18' "$PODMAN_LOG" || return 1
+  # Every reference is asserted in the owned node's crictl store.
+  grep -q '^podman exec drycc-quickwit-e2e-build-control-plane crictl images$' "$PODMAN_LOG" || return 1
+}
+
+build_and_load_default_version_tracks_the_commit() {
+  : > "$MAKE_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-build
+    unset VERSION
+    build_and_load > /dev/null
+  ) || return 1
+  local sha
+  sha=$(git -C "$REPO_ROOT" rev-parse --short HEAD)
+  grep -q "VERSION=e2e-$sha-[0-9]* " "$MAKE_LOG" || return 1
+}
+
+install_chart_builds_dependency_then_upgrades() {
+  : > "$HELM_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-install
+    export VERSION=$QW_TAG
+    install_chart
+  ) || return 1
+  local build_line upgrade_line
+  build_line=$(grep -n 'dependency build' "$HELM_LOG" | cut -d: -f1)
+  upgrade_line=$(grep -n 'upgrade --install quickwit' "$HELM_LOG" | cut -d: -f1)
+  [ -n "$build_line" ] && [ -n "$upgrade_line" ] || return 1
+  [ "$build_line" -lt "$upgrade_line" ] || return 1
+  grep -q -- "--install quickwit $REPO_ROOT/charts/quickwit -n drycc-quickwit --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageTag=$QW_TAG --set imagePullPolicy=IfNotPresent\$" "$HELM_LOG" || return 1
+  # No external-mode overrides ever reach the install command.
+  if grep -q 'storageEndpoint\|databaseUrl' "$HELM_LOG"; then
+    return 1
+  fi
+}
+
+install_chart_requires_version() {
+  local out status
+  out=$(
+    export CLUSTER=drycc-quickwit-e2e-install
+    unset VERSION
+    install_chart 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'VERSION' || return 1
+}
+
+wait_workloads_ready_rolls_all_five() {
+  : > "$KUBECTL_LOG"
+  (
+    wait_workloads_ready
+  ) || return 1
+  local comp
+  for comp in metastore control-plane janitor; do
+    grep -q "rollout status deployment/drycc-quickwit-$comp --timeout=300s" "$KUBECTL_LOG" || return 1
+  done
+  for comp in indexer searcher; do
+    grep -q "rollout status statefulset/drycc-quickwit-$comp --timeout=300s" "$KUBECTL_LOG" || return 1
+  done
+  [ "$(grep -c 'wait --for=condition=Ready pod -l component=drycc-quickwit-' "$KUBECTL_LOG")" -eq 5 ] || return 1
+}
+
+bucket_exists_accepts_a_listing() {
+  (
+    export FAKE_QW_BUCKET=1
+    bucket_exists
+  ) || return 1
+}
+
+bucket_exists_fails_when_absent() {
+  : > "$KUBECTL_LOG"
+  local status
+  out=$(
+    export FAKE_QW_BUCKET=0
+    bucket_exists 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  # The check ran: the rclone listing invocation is on record.
+  grep -q 'rclone lsd storage:quickwit' "$KUBECTL_LOG" || return 1
+}
+
+metastore_tables_exist_accepts_tables() {
+  (
+    export FAKE_QW_TABLES=7
+    metastore_tables_exist
+  ) || return 1
+}
+
+metastore_tables_exist_rejects_empty_schema() {
+  : > "$KUBECTL_LOG"
+  local status
+  (
+    export FAKE_QW_TABLES=0
+    metastore_tables_exist
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  # The check ran: the pg_tables count query is on record.
+  grep -q 'pg_tables' "$KUBECTL_LOG" || return 1
+}
+
+readyz_ok_accepts_200_rejects_500() {
+  (
+    export FAKE_QW_HEALTH=200
+    readyz_ok indexer
+  ) || return 1
+  : > "$KUBECTL_LOG"
+  if (
+    export FAKE_QW_HEALTH=500
+    readyz_ok indexer
+  ); then
+    return 1
+  fi
+  grep -q 'health/readyz' "$KUBECTL_LOG" || return 1
+}
+
+template_api_ok_accepts_200_rejects_404() {
+  (
+    export FAKE_QW_TEMPLATE_STATUS=200
+    template_api_ok
+  ) || return 1
+  : > "$KUBECTL_LOG"
+  if (
+    export FAKE_QW_TEMPLATE_STATUS=404
+    template_api_ok
+  ); then
+    return 1
+  fi
+  grep -q 'api/v1/templates/logs' "$KUBECTL_LOG" || return 1
+}
+
+values_yaml_keeps_the_default_modes() {
+  local yaml="$REPO_ROOT/_tests/values.yaml"
+  [ -f "$yaml" ] || return 1
+  # The chart's default on-cluster modes are the production path: the
+  # fixtures provide the Services/Secrets, no external overrides exist.
+  # Comment lines are excluded — the guard targets actual keys, not prose.
+  if grep -v '^[[:space:]]*#' "$yaml" \
+    | grep -q 'databaseUrl\|storageEndpoint\|storageAccesskey\|storageSecretkey\|storageBucket'; then
+    return 1
+  fi
+  # The documented tested shape: one replica per role, no persistence.
+  grep -v '^[[:space:]]*#' "$yaml" | grep -q 'enabled: false' || return 1
+}
+
+ensure_base_install_reuses_an_existing_release() {
+  : > "$HELM_LOG"
+  : > "$KUBECTL_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-ensure
+    export FAKE_HELM_STATUS=0
+    ensure_base_install
+  ) || return 1
+  # Reuse path: status only, no dependency build, no upgrade.
+  [ "$(grep -c 'dependency build' "$HELM_LOG")" -eq 0 ] || return 1
+  grep -q 'rollout status deployment/drycc-quickwit-metastore' "$KUBECTL_LOG" || return 1
+}
+
+ensure_base_install_installs_when_absent() {
+  : > "$HELM_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-ensure
+    export FAKE_HELM_STATUS=1
+    export VERSION=$QW_TAG
+    ensure_base_install
+  ) || return 1
+  grep -q 'dependency build' "$HELM_LOG" || return 1
+  grep -q -- '--install quickwit' "$HELM_LOG" || return 1
+}
+
+upgrade_chart_upgrades_without_install_using_version() {
+  : > "$HELM_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-upgrade
+    export VERSION=$QW_TAG
+    upgrade_chart "$REPO_ROOT/_tests/values.yaml"
+  ) || return 1
+  grep -q "^helm upgrade quickwit $REPO_ROOT/charts/quickwit -n drycc-quickwit -f $REPO_ROOT/_tests/values.yaml --set imageTag=$QW_TAG --set imagePullPolicy=IfNotPresent\$" "$HELM_LOG" || return 1
+  if grep -q -- '--install' "$HELM_LOG"; then
+    return 1
+  fi
+}
+
+upgrade_chart_derives_the_tag_from_the_live_deployment() {
+  : > "$HELM_LOG"
+  (
+    export CLUSTER=drycc-quickwit-e2e-upgrade
+    unset VERSION
+    upgrade_chart "$REPO_ROOT/_tests/values.yaml"
+  ) || return 1
+  grep -q -- '--set imageTag=e2e-existing' "$HELM_LOG" || return 1
+}
+
+# Full fake-binary integration: the orchestrator runs --only install end to
+# end without a real cluster and reports PASS.
+orchestrator_install_scenario_runs_green_with_fakes() {
+  local out status
+  out=$(
+    export PATH="$FAKE_BIN:$PATH"
+    export PROFILE=core
+    export E2E_ONLY=install
+    export CLUSTER=drycc-quickwit-e2e-fake-install
+    bash "$ORCHESTRATOR" 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'PASS install' || return 1
+  # The fake cluster lifecycle: exactly one create, one delete, by name.
+  [ "$(grep -c '^kind create cluster' "$KIND_LOG")" -eq 1 ] || return 1
+  [ "$(grep -c '^kind delete cluster' "$KIND_LOG")" -eq 1 ] || return 1
+  # The install contract ran: five rollouts, bucket, tables, template.
+  [ "$(grep -c 'rollout status deployment/drycc-quickwit-metastore' "$KUBECTL_LOG")" -ge 1 ] || return 1
+  grep -q 'rclone lsd storage:quickwit' "$KUBECTL_LOG" || return 1
+  grep -q 'pg_tables' "$KUBECTL_LOG" || return 1
+  grep -q 'api/v1/templates/logs' "$KUBECTL_LOG" || return 1
+  # Hygiene: no fixture secret value ever crossed a command line.
+  if grep -q 'e2e-database-password-0123456789\|e2e-storage-secret-key-0123456789' \
+    "$KUBECTL_LOG" "$HELM_LOG" "$PODMAN_LOG" "$MAKE_LOG"; then
+    return 1
+  fi
+}
+
+check "build_and_load builds via make and preloads four images" \
+  build_and_load_builds_and_preloads_four_images
+check "build_and_load defaults VERSION to e2e-<git sha>-<epoch>" \
+  build_and_load_default_version_tracks_the_commit
+check "install_chart builds the dependency before upgrading with IfNotPresent" \
+  install_chart_builds_dependency_then_upgrades
+check "install_chart fails loudly without VERSION" install_chart_requires_version
+check "wait_workloads_ready rolls out and waits all five workloads" \
+  wait_workloads_ready_rolls_all_five
+check "bucket_exists accepts a listing" bucket_exists_accepts_a_listing
+check "bucket_exists fails when the bucket is absent" bucket_exists_fails_when_absent
+check "metastore_tables_exist accepts a non-empty schema" \
+  metastore_tables_exist_accepts_tables
+check "metastore_tables_exist rejects an empty schema" \
+  metastore_tables_exist_rejects_empty_schema
+check "readyz_ok accepts 200 and rejects 500" readyz_ok_accepts_200_rejects_500
+check "template_api_ok accepts 200 and rejects 404" template_api_ok_accepts_200_rejects_404
+check "values.yaml keeps the chart's default modes" values_yaml_keeps_the_default_modes
+check "ensure_base_install reuses an existing release" \
+  ensure_base_install_reuses_an_existing_release
+check "ensure_base_install installs when the release is absent" \
+  ensure_base_install_installs_when_absent
+check "upgrade_chart upgrades (never --install) with the kept imageTag" \
+  upgrade_chart_upgrades_without_install_using_version
+check "upgrade_chart derives the tag from the live deployment when VERSION is unset" \
+  upgrade_chart_derives_the_tag_from_the_live_deployment
+check "orchestrator --only install runs green end to end on fakes" \
+  orchestrator_install_scenario_runs_green_with_fakes
 
 # --------------------------------------------------------------------- summary
 

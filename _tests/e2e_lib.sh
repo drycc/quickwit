@@ -266,6 +266,161 @@ install_storage_fixture() {
   kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-storage --timeout=300s
 }
 
+# QUICKWIT_IMAGE_REPO: the reference the chart renders with its default
+# values (imageRegistry: registry.drycc.cc, imageOrg: drycc); build_and_load
+# builds exactly this repository so the preloaded reference matches.
+QUICKWIT_IMAGE_REPO=registry.drycc.cc/drycc/quickwit
+
+# build_and_load: build the quickwit image with a unique per-run tag and
+# preload it, the python-dev init image, and both fixture images into this
+# run's kind cluster. VERSION defaults to e2e-<git short sha>-<epoch>
+# (unique per run, traceable to the commit) and is exported for
+# install_chart's --set imageTag. CODENAME selects the base image tag the
+# Dockerfile builds from (the CI build secret's current value is trixie).
+build_and_load() {
+  require_cmd make git
+  VERSION=${VERSION:-e2e-$(git -C "$REPO_ROOT" rev-parse --short HEAD)-$(date +%s)}
+  export VERSION
+  log "build quickwit image $QUICKWIT_IMAGE_REPO:$VERSION"
+  make -C "$REPO_ROOT" podman-build \
+    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
+  kind_load_image "$QUICKWIT_IMAGE_REPO:$VERSION"
+  kind_load_image "$PYTHON_DEV_IMAGE"
+  kind_load_image "$RUSTFS_IMAGE"
+  kind_load_image "$POSTGRES_IMAGE"
+  assert_preloaded_images \
+    "$QUICKWIT_IMAGE_REPO:$VERSION" "$PYTHON_DEV_IMAGE" \
+    "${RUSTFS_IMAGE%%@*}" "${POSTGRES_IMAGE%%@*}"
+}
+
+# install_chart: resolve the common library dependency from the Drycc OCI
+# registry, then install the chart in its DEFAULT modes (_tests/values.yaml
+# carries no databaseUrl/storageEndpoint overrides — the fixtures provide
+# the Services and Secrets the chart hardcodes). Images are preloaded into
+# kind, so the pull policy must be IfNotPresent, never Always.
+install_chart() {
+  local tag=${VERSION:?VERSION is not set; build_and_load must run first}
+  log "helm dependency build charts/quickwit (common from oci://registry.drycc.cc)"
+  helm dependency build "$REPO_ROOT/charts/quickwit"
+  log "install quickwit chart into $QUICKWIT_NAMESPACE with imageTag=$tag"
+  helm upgrade --install quickwit "$REPO_ROOT/charts/quickwit" \
+    -n "$QUICKWIT_NAMESPACE" --create-namespace \
+    -f "$REPO_ROOT/_tests/values.yaml" \
+    --set imageTag="$tag" \
+    --set imagePullPolicy=IfNotPresent
+}
+
+# ensure_base_install: make the default chart install exist before an
+# extended scenario runs, so `E2E_ONLY=retention`/`E2E_ONLY=upgrade-idempotency`
+# are self-contained on a fresh cluster. When the release is already
+# installed (a reused cluster, or an earlier scenario in the same run) it is
+# reused as-is; otherwise the full install path runs.
+ensure_base_install() {
+  if helm status quickwit -n "$QUICKWIT_NAMESPACE" > /dev/null 2>&1; then
+    log "base quickwit release already installed in $QUICKWIT_NAMESPACE; reusing it"
+    wait_workloads_ready
+    return 0
+  fi
+  log "no base quickwit release in $QUICKWIT_NAMESPACE; running the self-contained install"
+  build_and_load
+  install_database_fixture
+  install_storage_fixture
+  install_chart
+  wait_workloads_ready
+}
+
+# upgrade_chart <values-file>: helm upgrade the existing quickwit release
+# with <values-file>, keeping the installed imageTag and the preloaded
+# IfNotPresent policy. The tag comes from VERSION when this process built
+# the image; on a reused cluster (VERSION unset) it is derived from the live
+# metastore Deployment image so the upgrade never resets the tag to the
+# chart default. The release must already exist (ensure_base_install
+# guarantees it); this is `helm upgrade`, not `--install`. The common
+# dependency is (re)built first, matching install_chart.
+upgrade_chart() {
+  local values=$1 tag image
+  tag=${VERSION:-}
+  if [ -z "$tag" ]; then
+    image=$(kubectl -n "$QUICKWIT_NAMESPACE" get deployment drycc-quickwit-metastore \
+      -o jsonpath='{.spec.template.spec.containers[0].image}') \
+      || fail "could not read the installed quickwit image to derive imageTag"
+    tag=${image##*:}
+  fi
+  [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
+  log "helm dependency build charts/quickwit (common from oci://registry.drycc.cc)"
+  helm dependency build "$REPO_ROOT/charts/quickwit"
+  log "helm upgrade quickwit with $(basename "$values") (imageTag=$tag)"
+  helm upgrade quickwit "$REPO_ROOT/charts/quickwit" \
+    -n "$QUICKWIT_NAMESPACE" \
+    -f "$values" \
+    --set imageTag="$tag" \
+    --set imagePullPolicy=IfNotPresent
+}
+
+# wait_workloads_ready: bounded waits for all five workloads. rollout status
+# can briefly report the stale pre-deletion status, so each component also
+# gets a bounded pod-level Ready wait (persistence-scenario precedent).
+wait_workloads_ready() {
+  local comp
+  for comp in metastore control-plane janitor; do
+    kubectl -n "$QUICKWIT_NAMESPACE" rollout status "deployment/drycc-quickwit-$comp" --timeout=300s
+  done
+  for comp in indexer searcher; do
+    kubectl -n "$QUICKWIT_NAMESPACE" rollout status "statefulset/drycc-quickwit-$comp" --timeout=300s
+  done
+  for comp in metastore control-plane janitor indexer searcher; do
+    kubectl -n "$QUICKWIT_NAMESPACE" wait --for=condition=Ready \
+      pod -l "component=drycc-quickwit-$comp" --timeout=120s > /dev/null
+  done
+}
+
+# quickwit_pod_exec <component> <command...>: run a command in the workload
+# pod. indexer/searcher are StatefulSets; the rest are Deployments.
+quickwit_pod_exec() {
+  local component=$1
+  shift
+  case "$component" in
+    indexer | searcher) kubectl -n "$QUICKWIT_NAMESPACE" exec "sts/drycc-quickwit-$component" -- "$@" ;;
+    *) kubectl -n "$QUICKWIT_NAMESPACE" exec "deploy/drycc-quickwit-$component" -- "$@" ;;
+  esac
+}
+
+# bucket_exists: the storage bucket must be listable with the rclone binary's
+# absolute install-stack path (kubectl exec sees the image ENV PATH, not
+# install-stack's PATH). rclone lsd exits 0 for an existing bucket.
+bucket_exists() {
+  quickwit_pod_exec indexer /opt/drycc/rclone/bin/rclone lsd storage:quickwit > /dev/null
+}
+
+# metastore_tables_exist: the quickwit database schema must be non-empty,
+# proving the metastore migrations ran against the fixture database. psql
+# rides the pod's local trust socket, so the password is never sent; the
+# login comes from the pod env via printenv and is never printed.
+metastore_tables_exist() {
+  local user count
+  user=$(kubectl -n "$QUICKWIT_NAMESPACE" exec deploy/drycc-database -- printenv POSTGRES_USER) \
+    || fail "could not read POSTGRES_USER from the postgres fixture"
+  count=$(kubectl -n "$QUICKWIT_NAMESPACE" exec deploy/drycc-database -- \
+    psql -U "$user" -d quickwit -tAc \
+    "SELECT count(*) FROM pg_tables WHERE schemaname='public'") \
+    || fail "could not query pg_tables in the quickwit database"
+  [ "${count:-0}" -gt 0 ]
+}
+
+# readyz_ok <component>: the workload's own /health/readyz answers 200.
+readyz_ok() {
+  [ "$(quickwit_pod_exec "$1" curl -s -o /dev/null -w '%{http_code}' \
+    http://127.0.0.1:7280/health/readyz)" = "200" ]
+}
+
+# template_api_ok: GET /api/v1/templates/logs answers 200 from the indexer —
+# the evidence the post-install hook Job ran (it is hook-deleted on success,
+# so the API is the only observable contract).
+template_api_ok() {
+  [ "$(quickwit_pod_exec indexer curl -s -o /dev/null -w '%{http_code}' \
+    http://127.0.0.1:7280/api/v1/templates/logs)" = "200" ]
+}
+
 # prepare_environment: cluster preflight only. The fixtures and chart install
 # live in the `install` scenario so later scenarios can run against an
 # uninstalled cluster or a reused one.

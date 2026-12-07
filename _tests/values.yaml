@@ -1,0 +1,21 @@
+# Live E2E values for charts/quickwit. The chart installs in its DEFAULT
+# modes: database.enabled and storage.enabled stay true and NO databaseUrl or
+# storageEndpoint override exists here — the PostgreSQL/RustFS fixtures in
+# _tests/ provide the Services and Secrets the chart helper hardcodes
+# (drycc-database:5432 + database-creds, drycc-storage:9000 + storage-creds),
+# which is exactly the production wiring.
+#
+# imageTag and imagePullPolicy are injected at install time by the
+# orchestrator (--set imageTag=$VERSION --set imagePullPolicy=IfNotPresent);
+# they are deliberately not hardcoded here.
+#
+# Documented tested shape: one replica per role (the chart defaults), and the
+# indexer/searcher run without persistence — splits live in the RustFS
+# fixture, so the persistence scenario proves S3+PostgreSQL survive full pod
+# replacement with no local-only state.
+indexer:
+  persistence:
+    enabled: false
+searcher:
+  persistence:
+    enabled: false

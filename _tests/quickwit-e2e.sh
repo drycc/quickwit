@@ -89,6 +89,37 @@ EOF
 CORE_SCENARIOS=(install template ingest-search persistence)
 EXTENDED_SCENARIOS=(retention upgrade-idempotency)
 
+# scenario_install: build and preload the images, install both fixtures and
+# the chart in its default on-cluster modes, then assert the install contract
+# with bounded waits: all five workloads Ready, the quickwit bucket created
+# by init-quickwit, the metastore migrations applied, every /health/readyz
+# answering 200, and the hook Job's `logs` index template present.
+scenario_install() {
+  build_and_load
+  install_database_fixture
+  install_storage_fixture
+  install_chart
+  wait_workloads_ready
+
+  log "assert the quickwit bucket exists (created by init-quickwit)"
+  wait_for 60 bucket_exists \
+    || fail "bucket quickwit not found (rclone lsd storage:quickwit)"
+
+  log "assert the metastore schema exists (migrations ran)"
+  wait_for 60 metastore_tables_exist \
+    || fail "no tables in the quickwit database (metastore migrations missing)"
+
+  log "assert every workload answers /health/readyz with 200"
+  local component
+  for component in metastore control-plane janitor indexer searcher; do
+    readyz_ok "$component" || fail "$component did not answer /health/readyz with 200"
+  done
+
+  log "assert the hook Job installed the logs index template"
+  wait_for 60 template_api_ok \
+    || fail "GET /api/v1/templates/logs did not answer 200 (hook Job evidence)"
+}
+
 selected_scenarios() {
   local all=("${CORE_SCENARIOS[@]+"${CORE_SCENARIOS[@]}"}")
   if [ "$PROFILE" = "extended" ]; then
