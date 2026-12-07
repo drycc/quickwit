@@ -172,7 +172,9 @@ scenario_ingest_search() {
         ; fail "search results do not match the ingested batch"; }
 
   log "assert split objects exist in the storage bucket"
-  quickwit_path_exists indexes \
+  # commit=force publishes the split, but the upload to the bucket is
+  # asynchronous — bounded-wait instead of asserting immediately.
+  wait_for 120 quickwit_path_exists indexes \
     || fail "no split objects under storage:quickwit/indexes"
 }
 
