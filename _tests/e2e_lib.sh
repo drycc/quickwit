@@ -28,9 +28,9 @@ QUICKWIT_NAMESPACE=drycc-quickwit
 # kind_load_image pulls the digest-pinned reference (content verification)
 # and re-tags before saving.
 POSTGRES_IMAGE=${POSTGRES_IMAGE:-docker.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}
-# Loaded by build_and_load in a later task (the chart's netcat init image).
-# shellcheck disable=SC2034  # consumed by build_and_load
-PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest
+# The chart's netcat init-container image, set by set_registry_globals from
+# the Woodpecker-injected DEV_REGISTRY; never hardcoded.
+PYTHON_DEV_IMAGE=
 
 # RustFS object-storage fixture image, pinned by digest (Database/Registry
 # E2E precedent): MinIO's former public repositories no longer allow
@@ -382,28 +382,41 @@ install_storage_fixture() {
   kubectl -n "$QUICKWIT_NAMESPACE" rollout status deployment/drycc-storage --timeout=300s
 }
 
-# QUICKWIT_IMAGE_REPO: the reference the chart renders with its default
-# values (imageRegistry: registry.drycc.cc, imageOrg: drycc); build_and_load
-# builds exactly this repository so the preloaded reference matches.
-QUICKWIT_IMAGE_REPO=registry.drycc.cc/drycc/quickwit
+# QUICKWIT_IMAGE_REPO: the repository the image is built into and preloaded
+# from, set by set_registry_globals from the Woodpecker-injected
+# DEV_REGISTRY. The chart install/upgrade renders the same reference through
+# --set imageRegistry, so the preloaded image is exactly what the pods run.
+QUICKWIT_IMAGE_REPO=
+
+# set_registry_globals: derive the image references from the injected
+# DEV_REGISTRY. No registry is hardcoded and no registry/CODENAME default is
+# applied; both must come from the pipeline environment.
+set_registry_globals() {
+  : "${DEV_REGISTRY:?DEV_REGISTRY is not set: it is injected by Woodpecker and must be passed (no default)}"
+  DEV_REGISTRY=${DEV_REGISTRY%/}
+  export DEV_REGISTRY
+  QUICKWIT_IMAGE_REPO="$DEV_REGISTRY/drycc/quickwit"
+  PYTHON_DEV_IMAGE="$DEV_REGISTRY/drycc/python-dev:latest"
+}
 
 # build_and_load: build the quickwit image with a unique per-run tag and
 # preload it, the python-dev init image, and both fixture images into this
 # run's kind cluster. VERSION defaults to e2e-<git short sha>-<epoch>
 # (unique per run, traceable to the commit) and is exported for
-# install_chart's --set imageTag. CODENAME selects the base image tag the
-# Dockerfile builds from: it is injected by Woodpecker (from_secret) and
-# MUST be provided by the caller — it is never defaulted, so a run without
-# the CI secret fails loudly here instead of building against an
-# uncontrolled base image.
+# install_chart's --set imageTag. CODENAME selects the base image tag and
+# DEV_REGISTRY the registry the Dockerfile builds from: both are injected by
+# Woodpecker (from_secret) and MUST be provided by the caller — they are
+# never defaulted, so a run without the CI secrets fails loudly here instead
+# of building against an uncontrolled base image or registry.
 build_and_load() {
   require_cmd make git
   : "${CODENAME:?CODENAME is not set: it is injected by Woodpecker and must be passed (no default)}"
+  set_registry_globals
   VERSION=${VERSION:-e2e-$(git -C "$REPO_ROOT" rev-parse --short HEAD)-$(date +%s)}
   export VERSION
   log "build quickwit image $QUICKWIT_IMAGE_REPO:$VERSION (CODENAME=$CODENAME)"
   make -C "$REPO_ROOT" podman-build \
-    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="$CODENAME"
+    DRYCC_REGISTRY="$DEV_REGISTRY" VERSION="$VERSION" CODENAME="$CODENAME"
   kind_load_image "$QUICKWIT_IMAGE_REPO:$VERSION"
   kind_load_image "$PYTHON_DEV_IMAGE"
   kind_load_image "$RUSTFS_IMAGE"
@@ -420,12 +433,14 @@ build_and_load() {
 # kind, so the pull policy must be IfNotPresent, never Always.
 install_chart() {
   local tag=${VERSION:?VERSION is not set; build_and_load must run first}
-  log "helm dependency build charts/quickwit (common from oci://registry.drycc.cc)"
+  set_registry_globals
+  log "helm dependency build charts/quickwit (the common library dependency)"
   helm dependency build "$REPO_ROOT/charts/quickwit"
-  log "install quickwit chart into $QUICKWIT_NAMESPACE with imageTag=$tag"
+  log "install quickwit chart into $QUICKWIT_NAMESPACE with imageRegistry=$DEV_REGISTRY imageTag=$tag"
   helm upgrade --install quickwit "$REPO_ROOT/charts/quickwit" \
     -n "$QUICKWIT_NAMESPACE" --create-namespace \
     -f "$REPO_ROOT/_tests/values.yaml" \
+    --set imageRegistry="$DEV_REGISTRY" \
     --set imageTag="$tag" \
     --set imagePullPolicy=IfNotPresent
 }
@@ -459,6 +474,7 @@ ensure_base_install() {
 # dependency is (re)built first, matching install_chart.
 upgrade_chart() {
   local values=$1 tag image
+  set_registry_globals
   tag=${VERSION:-}
   if [ -z "$tag" ]; then
     image=$(kubectl -n "$QUICKWIT_NAMESPACE" get deployment drycc-quickwit-metastore \
@@ -467,12 +483,13 @@ upgrade_chart() {
     tag=${image##*:}
   fi
   [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
-  log "helm dependency build charts/quickwit (common from oci://registry.drycc.cc)"
+  log "helm dependency build charts/quickwit (the common library dependency)"
   helm dependency build "$REPO_ROOT/charts/quickwit"
-  log "helm upgrade quickwit with $(basename "$values") (imageTag=$tag)"
+  log "helm upgrade quickwit with $(basename "$values") (imageRegistry=$DEV_REGISTRY imageTag=$tag)"
   helm upgrade quickwit "$REPO_ROOT/charts/quickwit" \
     -n "$QUICKWIT_NAMESPACE" \
     -f "$values" \
+    --set imageRegistry="$DEV_REGISTRY" \
     --set imageTag="$tag" \
     --set imagePullPolicy=IfNotPresent
 }

@@ -377,8 +377,12 @@ Live-verified 0.9.3 semantics recorded during implementation (also in
   the retention schedule accepts a 6-field cron (`0 * * * * *`);
 - the index config rejects `indexing_settings.timestamp_field`; the
   timestamp field lives on the doc mapping and must be `fast`;
-- `CODENAME` is never defaulted in the harness: it is injected by
-  Woodpecker (`from_secret: codename`) and must be exported by the caller.
+- `CODENAME` and `DEV_REGISTRY` are never defaulted in the harness: they are
+  injected by Woodpecker (`from_secret: codename`/`dev_registry`) and must
+  be exported by the caller. The harness derives the built and preloaded
+  image references from `DEV_REGISTRY`, and the chart install/upgrade passes
+  `--set imageRegistry=$DEV_REGISTRY` so the rendered references match the
+  preloaded images.
 
 Observations recorded during implementation:
 

@@ -74,15 +74,15 @@ still searches in full. Self-contained via `ensure_base_install`.
 ### Build, preload, and chart install
 
 `build_and_load` runs `make podman-build` with a unique per-run
-`VERSION=e2e-<git short sha>-<epoch>` (overridable via the environment) and
-`DRYCC_REGISTRY=registry.drycc.cc`, so the built image reference matches
-the chart's default `imageRegistry`/`imageOrg`. `CODENAME` selects the base
-image tag: it is injected by Woodpecker (from_secret `codename`) and must be
-exported in the caller's environment — the harness never defaults it, so a
-run without the CI secret fails loudly before building.
+`VERSION=e2e-<git short sha>-<epoch>` (overridable via the environment),
+`DRYCC_REGISTRY=$DEV_REGISTRY`, and `CODENAME`. `CODENAME` selects the base
+image tag and `DEV_REGISTRY` the registry the image is built into: both are
+injected by Woodpecker (from_secret `codename`/`dev_registry`) and must be
+exported in the caller's environment — the harness never defaults either,
+so a run without the CI secrets fails loudly before building.
 It preloads four images via `kind load image-archive`: the built
-`quickwit:$VERSION`, `registry.drycc.cc/drycc/python-dev:latest` (the
-netcat init containers), and the two fixture images.
+`$DEV_REGISTRY/drycc/quickwit:$VERSION`, `$DEV_REGISTRY/drycc/python-dev:latest`
+(the netcat init containers), and the two fixture images.
 
 `install_chart` runs `helm dependency build charts/quickwit` first (the
 chart depends on `common ~1.1.6` from `oci://registry.drycc.cc/drycc/charts`;
@@ -92,12 +92,15 @@ the generated `Chart.lock` and `charts/*/charts/` are gitignored), then:
 helm upgrade --install quickwit charts/quickwit \
   -n drycc-quickwit --create-namespace \
   -f _tests/values.yaml \
+  --set imageRegistry=$DEV_REGISTRY \
   --set imageTag=$VERSION --set imagePullPolicy=IfNotPresent
 ```
 
-Images are preloaded, so the pull policy is `IfNotPresent`, never `Always`.
-No `databaseUrl`/`storageEndpoint` overrides are passed: the chart default
-on-cluster modes are the production path.
+`--set imageRegistry=$DEV_REGISTRY` renders the same image references the
+harness preloaded, so every workload and init container resolves
+namespace-locally. Images are preloaded, so the pull policy is
+`IfNotPresent`, never `Always`. No `databaseUrl`/`storageEndpoint` overrides
+are passed: the chart default on-cluster modes are the production path.
 
 ### Fixtures and the chart's default modes
 
@@ -206,6 +209,9 @@ Environment:
 - `CODENAME` — base image codename passed to `make podman-build`.
   REQUIRED, no default: injected by Woodpecker (`from_secret: codename`);
   export it when running locally.
+- `DEV_REGISTRY` — image registry the image is built into and the chart is
+  installed from. REQUIRED, no default: injected by Woodpecker
+  (`from_secret: dev_registry`); export it when running locally.
 - `RUSTFS_IMAGE` / `POSTGRES_IMAGE` — fixture images preloaded into kind
   (defaults: the digest-pinned references above; a tag-only override uses
   the exists-or-pull preload path).

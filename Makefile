@@ -24,11 +24,11 @@ check-podman:
 	fi
 
 podman-build:
-	podman build --build-arg CODENAME=${CODENAME} -t ${IMAGE} .
+	podman build --build-arg CODENAME=${CODENAME} --build-arg DEV_REGISTRY=${DEV_REGISTRY} -t ${IMAGE} .
 	podman tag ${IMAGE} ${MUTABLE_IMAGE}
 
 podman-buildx:
-	podman buildx build --build-arg CODENAME=${CODENAME} --platform ${PLATFORM} -t ${IMAGE} --push .
+	podman buildx build --build-arg CODENAME=${CODENAME} --build-arg DEV_REGISTRY=${DEV_REGISTRY} --platform ${PLATFORM} -t ${IMAGE} --push .
 
 clean: check-podman
 	podman rmi $(IMAGE)

@@ -3,9 +3,11 @@
 # podman, kind, kubectl, helm, python3, curl, and nested-container support
 # (kind nodes run inside the agent); the suite does not provision runners.
 # It uses the shared `type: e2e` agent, separate from the `type: exec`
-# agents that run test-linux and publication. The steps carry no publish or
-# registry credentials: the harness builds and loads images locally and
-# uses its documented public image defaults.
+# agents that run test-linux and publication. The suite builds the image
+# locally and preloads it plus the dev and fixture images from the
+# Woodpecker-injected DEV_REGISTRY; CODENAME selects the base image tag.
+# Both are passed from the pipeline secrets, never defaulted or hardcoded.
+# The steps carry no publish or registry credentials.
 labels:
   type: e2e
 
@@ -17,6 +19,8 @@ steps:
   environment:
     CODENAME:
       from_secret: codename
+    DEV_REGISTRY:
+      from_secret: dev_registry
   when:
     event:
     - pull_request
@@ -31,6 +35,8 @@ steps:
   environment:
     CODENAME:
       from_secret: codename
+    DEV_REGISTRY:
+      from_secret: dev_registry
   when:
     event:
     - push

@@ -14,6 +14,9 @@
 #                          (default: e2e-<git short sha>-<epoch>)
 #   CODENAME               base image codename for make podman-build
 #                          (REQUIRED: injected by Woodpecker, no default)
+#   DEV_REGISTRY           image registry the image is built into and the
+#                          chart is installed from (REQUIRED: injected by
+#                          Woodpecker, no default)
 #   RUSTFS_IMAGE           digest-pinned RustFS storage fixture image
 #                          preloaded into kind (see _tests/README.md)
 #   POSTGRES_IMAGE         digest-pinned postgres:18 metastore fixture image

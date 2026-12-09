@@ -773,7 +773,7 @@ case "\$1" in
       if [ "\$prev" = "-o" ]; then printf 'archive' > "\$a"; fi
       prev="\$a"
     done ;;
-  exec) [ "\$3" = "crictl" ] && printf 'IMAGE  TAG  SIZE\ndocker.io/library/postgres  18  10MB\ndocker.io/rustfs/rustfs  1.0.7  15MB\nregistry.drycc.cc/drycc/quickwit  %s  20MB\nregistry.drycc.cc/drycc/python-dev  latest  5MB\n' "\$(cat "$TEST_TMP/last-qw-version" 2>/dev/null || printf e2e-test)" ;;
+  exec) [ "\$3" = "crictl" ] && printf 'IMAGE  TAG  SIZE\ndocker.io/library/postgres  18  10MB\ndocker.io/rustfs/rustfs  1.0.7  15MB\n%s/drycc/quickwit  %s  20MB\n%s/drycc/python-dev  latest  5MB\n' "\${DEV_REGISTRY:-}" "\$(cat "$TEST_TMP/last-qw-version" 2>/dev/null || printf e2e-test)" "\${DEV_REGISTRY:-}" ;;
 esac
 case "\$*" in
   *"port-forward"*)
@@ -854,13 +854,13 @@ kind_load_image_tag_only_exists_or_pull() {
   (
     export CLUSTER=drycc-quickwit-e2e-load
     export FAKE_PODMAN_HAS_IMAGE=1
-    kind_load_image "registry.drycc.cc/drycc/python-dev:latest"
+    kind_load_image "registry.example.test/drycc/python-dev:latest"
   ) || return 1
   # The image exists locally: no pull, straight to save + load.
   if grep -q '^podman pull ' "$PODMAN_LOG"; then
     return 1
   fi
-  grep -q '^podman image exists registry.drycc.cc/drycc/python-dev:latest$' "$PODMAN_LOG" || return 1
+  grep -q '^podman image exists registry.example.test/drycc/python-dev:latest$' "$PODMAN_LOG" || return 1
 }
 
 kind_load_image_tag_only_pulls_when_absent() {
@@ -868,9 +868,9 @@ kind_load_image_tag_only_pulls_when_absent() {
   (
     export CLUSTER=drycc-quickwit-e2e-load
     export FAKE_PODMAN_HAS_IMAGE=0
-    kind_load_image "registry.drycc.cc/drycc/python-dev:latest"
+    kind_load_image "registry.example.test/drycc/python-dev:latest"
   ) || return 1
-  grep -q '^podman pull registry.drycc.cc/drycc/python-dev:latest$' "$PODMAN_LOG" || return 1
+  grep -q '^podman pull registry.example.test/drycc/python-dev:latest$' "$PODMAN_LOG" || return 1
 }
 
 assert_preloaded_images_accepts_present_refs() {
@@ -884,7 +884,7 @@ assert_preloaded_images_fails_on_missing_ref() {
   local out status
   out=$(
     export CLUSTER=drycc-quickwit-e2e-load
-    assert_preloaded_images "registry.drycc.cc/drycc/nope:1" 2>&1
+    assert_preloaded_images "registry.example.test/drycc/nope:1" 2>&1
   )
   status=$?
   [ "$status" -ne 0 ] || return 1
@@ -1107,7 +1107,7 @@ case "\$*" in
   *"rclone lsf storage:quickwit/indexes"*) printf '%s' "\${FAKE_QW_INDEXES_LISTING:-}" ;;
   *"rclone lsf storage:quickwit"*) printf '%s' "\${FAKE_QW_RCLONE_LSF:-}" ;;
   *"printenv POSTGRES_USER"*) printf 'e2e-quickwit\n' ;;
-  *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-registry.drycc.cc/drycc/quickwit:e2e-existing}" ;;
+  *"jsonpath"*) printf '%s\n' "\${FAKE_QW_LIVE_IMAGE:-\${DEV_REGISTRY:-}/drycc/quickwit:e2e-existing}" ;;
 esac
 case "\$*" in
   *"port-forward"*)
@@ -1145,6 +1145,7 @@ EOF
 chmod +x "$FAKE_BIN/kubectl" "$FAKE_BIN/make"
 
 QW_TAG=e2e-0000000-1700000000
+QW_DEV_REGISTRY=registry.example.test
 
 build_and_load_builds_and_preloads_four_images() {
   : > "$MAKE_LOG"
@@ -1152,16 +1153,17 @@ build_and_load_builds_and_preloads_four_images() {
   (
     export CLUSTER=drycc-quickwit-e2e-build
     export VERSION=$QW_TAG
-    export CODENAME=trixie
+    export CODENAME=test-codename
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     build_and_load
   ) || return 1
-  grep -q "^make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$QW_TAG CODENAME=trixie\$" "$MAKE_LOG" || return 1
+  grep -q "^make -C $REPO_ROOT podman-build DRYCC_REGISTRY=$QW_DEV_REGISTRY VERSION=$QW_TAG CODENAME=test-codename\$" "$MAKE_LOG" || return 1
   # All four images are saved and loaded.
   local saves
   saves=$(grep -c '^podman save ' "$PODMAN_LOG")
   [ "$saves" -eq 4 ] || return 1
-  grep -q "save .*registry.drycc.cc_drycc_quickwit_$QW_TAG" "$PODMAN_LOG" || return 1
-  grep -q 'save .*registry.drycc.cc_drycc_python-dev_latest' "$PODMAN_LOG" || return 1
+  grep -q "save .*${QW_DEV_REGISTRY}_drycc_quickwit_$QW_TAG" "$PODMAN_LOG" || return 1
+  grep -q "save .*${QW_DEV_REGISTRY}_drycc_python-dev_latest" "$PODMAN_LOG" || return 1
   grep -q 'save .*docker.io_rustfs_rustfs_1.0.7' "$PODMAN_LOG" || return 1
   grep -q 'save .*docker.io_library_postgres_18' "$PODMAN_LOG" || return 1
   # Every reference is asserted in the owned node's crictl store.
@@ -1173,7 +1175,8 @@ build_and_load_default_version_tracks_the_commit() {
   (
     export CLUSTER=drycc-quickwit-e2e-build
     unset VERSION
-    export CODENAME=trixie
+    export CODENAME=test-codename
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     build_and_load > /dev/null
   ) || return 1
   local sha
@@ -1195,11 +1198,28 @@ build_and_load_requires_codename() {
   printf '%s' "$out" | grep -q 'CODENAME' || return 1
 }
 
+build_and_load_requires_dev_registry() {
+  # DEV_REGISTRY is injected by Woodpecker and never defaulted: a run
+  # without it must fail loudly instead of building into an uncontrolled
+  # registry.
+  local out status
+  out=$(
+    export CLUSTER=drycc-quickwit-e2e-build
+    export CODENAME=test-codename
+    unset DEV_REGISTRY
+    build_and_load 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'DEV_REGISTRY' || return 1
+}
+
 install_chart_builds_dependency_then_upgrades() {
   : > "$HELM_LOG"
   (
     export CLUSTER=drycc-quickwit-e2e-install
     export VERSION=$QW_TAG
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     install_chart
   ) || return 1
   local build_line upgrade_line
@@ -1207,7 +1227,7 @@ install_chart_builds_dependency_then_upgrades() {
   upgrade_line=$(grep -n 'upgrade --install quickwit' "$HELM_LOG" | cut -d: -f1)
   [ -n "$build_line" ] && [ -n "$upgrade_line" ] || return 1
   [ "$build_line" -lt "$upgrade_line" ] || return 1
-  grep -q -- "--install quickwit $REPO_ROOT/charts/quickwit -n drycc-quickwit --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageTag=$QW_TAG --set imagePullPolicy=IfNotPresent\$" "$HELM_LOG" || return 1
+  grep -q -- "--install quickwit $REPO_ROOT/charts/quickwit -n drycc-quickwit --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=$QW_DEV_REGISTRY --set imageTag=$QW_TAG --set imagePullPolicy=IfNotPresent\$" "$HELM_LOG" || return 1
   # No external-mode overrides ever reach the install command.
   if grep -q 'storageEndpoint\|databaseUrl' "$HELM_LOG"; then
     return 1
@@ -1344,7 +1364,8 @@ ensure_base_install_installs_when_absent() {
     export CLUSTER=drycc-quickwit-e2e-ensure
     export FAKE_HELM_STATUS=1
     export VERSION=$QW_TAG
-    export CODENAME=trixie
+    export CODENAME=test-codename
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     ensure_base_install
   ) || return 1
   grep -q 'dependency build' "$HELM_LOG" || return 1
@@ -1356,9 +1377,10 @@ upgrade_chart_upgrades_without_install_using_version() {
   (
     export CLUSTER=drycc-quickwit-e2e-upgrade
     export VERSION=$QW_TAG
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     upgrade_chart "$REPO_ROOT/_tests/values.yaml"
   ) || return 1
-  grep -q "^helm upgrade quickwit $REPO_ROOT/charts/quickwit -n drycc-quickwit -f $REPO_ROOT/_tests/values.yaml --set imageTag=$QW_TAG --set imagePullPolicy=IfNotPresent\$" "$HELM_LOG" || return 1
+  grep -q "^helm upgrade quickwit $REPO_ROOT/charts/quickwit -n drycc-quickwit -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=$QW_DEV_REGISTRY --set imageTag=$QW_TAG --set imagePullPolicy=IfNotPresent\$" "$HELM_LOG" || return 1
   if grep -q -- '--install' "$HELM_LOG"; then
     return 1
   fi
@@ -1369,6 +1391,7 @@ upgrade_chart_derives_the_tag_from_the_live_deployment() {
   (
     export CLUSTER=drycc-quickwit-e2e-upgrade
     unset VERSION
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     upgrade_chart "$REPO_ROOT/_tests/values.yaml"
   ) || return 1
   grep -q -- '--set imageTag=e2e-existing' "$HELM_LOG" || return 1
@@ -1387,7 +1410,8 @@ orchestrator_install_scenario_runs_green_with_fakes() {
   : > "$MAKE_LOG"
   (
     export PATH="$FAKE_BIN:$PATH"
-    export CODENAME=trixie
+    export CODENAME=test-codename
+    export DEV_REGISTRY=$QW_DEV_REGISTRY
     export CLUSTER=drycc-quickwit-e2e-test-install
     scenario_install
   ) || return 1
@@ -1407,6 +1431,8 @@ check "build_and_load defaults VERSION to e2e-<git sha>-<epoch>" \
   build_and_load_default_version_tracks_the_commit
 check "build_and_load requires the injected CODENAME (no default)" \
   build_and_load_requires_codename
+check "build_and_load requires the injected DEV_REGISTRY (no default)" \
+  build_and_load_requires_dev_registry
 check "install_chart builds the dependency before upgrading with IfNotPresent" \
   install_chart_builds_dependency_then_upgrades
 check "install_chart fails loudly without VERSION" install_chart_requires_version

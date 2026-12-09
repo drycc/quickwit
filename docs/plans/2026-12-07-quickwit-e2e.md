@@ -12,8 +12,8 @@
 
 ## Global Constraints
 
-- Repository: `quickwit`. Build the quickwit image from the current commit: `make podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=e2e-$(git rev-parse --short HEAD)-$(date +%s) CODENAME=trixie` (`versioning.mk` yields `registry.drycc.cc/drycc/quickwit:$VERSION`, matching the chart's `imageRegistry`/`imageOrg` defaults).
-- The kind node cannot reach Docker Hub: preload the built quickwit image, `registry.drycc.cc/drycc/python-dev:latest` (netcat init containers), the RustFS image, and the postgres image.
+- Repository: `quickwit`. Build the quickwit image from the current commit: `make podman-build DRYCC_REGISTRY=$DEV_REGISTRY VERSION=e2e-$(git rev-parse --short HEAD)-$(date +%s) CODENAME=$CODENAME`. `DEV_REGISTRY` and `CODENAME` are injected by Woodpecker (`from_secret: dev_registry`/`codename`), required, and never defaulted; `versioning.mk` yields `$DEV_REGISTRY/drycc/quickwit:$VERSION`.
+- The kind node cannot reach Docker Hub: preload the built quickwit image, `$DEV_REGISTRY/drycc/python-dev:latest` (netcat init containers), the RustFS image, and the postgres image.
 - The host kind/helm are authoritative and recorded, never pinned (Registry convention). Helm v3 and v4 are accepted.
 - Everything installs into the fixed namespace `drycc-quickwit`; `_tests` manifests hardcode it.
 - **The chart installs in its default mode**: no `databaseUrl`, no `storageEndpoint`; `database.enabled: true` and `storage.enabled: true`. The chart resolves `postgres://$(user):$(pass)@drycc-database:5432/quickwit` from Secret `database-creds` (keys `user`/`password`), `DRYCC_STORAGE_BUCKET=quickwit`, `http://drycc-storage:9000`, and keys `accesskey`/`secretkey` from Secret `storage-creds`. The fixtures provide exactly those Services and Secrets — never the external overrides.
@@ -71,7 +71,7 @@ Run: `bash -n _tests/*.sh && shellcheck _tests/*.sh` — expect clean (shellchec
 - Modify: `_tests/e2e_lib.sh`, `_tests/test_e2e_lib.sh`
 
 **Interfaces:**
-- `POSTGRES_IMAGE=docker.io/library/postgres:18@sha256:<pin>`; `PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest`.
+- `POSTGRES_IMAGE=docker.io/library/postgres:18@sha256:<pin>`; `PYTHON_DEV_IMAGE=$DEV_REGISTRY/drycc/python-dev:latest`, derived from the Woodpecker-injected `DEV_REGISTRY` (required, never defaulted).
 - `kind_load_retry <archive>` (3 attempts), `kind_load_image <image>` (digest-pinned refs always pulled then re-tagged; tag-only refs exists-or-pull; `podman save --format docker-archive` + `kind load image-archive`), `assert_preloaded_images <repo:tag>...` (`podman exec <cluster>-control-plane crictl images`).
 - `install_database_fixture`: `kind_load_image "$POSTGRES_IMAGE"` → ensure namespace → `kubectl apply -f _tests/postgres.yaml` → `kubectl -n drycc-quickwit rollout status deployment/drycc-database --timeout=300s` → `wait_database_ready` (bounded `pg_isready` exec loop).
 - `_tests/postgres.yaml` (all in `drycc-quickwit`): Secret **`database-creds`** (`stringData` `user: e2e-quickwit`, `password: e2e-database-password-0123456789`); Deployment **`drycc-database`** (tag-only `postgres:18`, `POSTGRES_DB=quickwit`, `POSTGRES_USER`/`POSTGRES_PASSWORD` via `secretKeyRef` from `database-creds` keys `user`/`password`, `PGDATA=/var/lib/postgresql/data/pg`, emptyDir volume, `exec` readinessProbe `pg_isready -U e2e-quickwit -d quickwit`); Service **`drycc-database`** port 5432.
@@ -112,8 +112,8 @@ Run: `bash -n _tests/*.sh && shellcheck _tests/*.sh` — expect clean (shellchec
 - Modify: `_tests/e2e_lib.sh`, `_tests/quickwit-e2e.sh` (register `install`), `_tests/test_e2e_lib.sh`
 
 **Interfaces:**
-- `build_and_load`: exports `VERSION=${VERSION:-e2e-<short-sha>-<epoch>}`, runs `make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$VERSION CODENAME=${CODENAME:-trixie}`, then `kind_load_image` for `registry.drycc.cc/drycc/quickwit:$VERSION`, `$PYTHON_DEV_IMAGE`, `$RUSTFS_IMAGE`, `$POSTGRES_IMAGE`; `assert_preloaded_images` on all four.
-- `install_chart`: `helm dependency build charts/quickwit` then `helm upgrade --install quickwit charts/quickwit -n drycc-quickwit --create-namespace -f _tests/values.yaml --set imageTag=$VERSION --set imagePullPolicy=IfNotPresent`.
+- `build_and_load`: exports `VERSION=${VERSION:-e2e-<short-sha>-<epoch>}`, requires the Woodpecker-injected `DEV_REGISTRY` and `CODENAME` (never defaulted), runs `make -C $REPO_ROOT podman-build DRYCC_REGISTRY=$DEV_REGISTRY VERSION=$VERSION CODENAME=$CODENAME`, then `kind_load_image` for `$DEV_REGISTRY/drycc/quickwit:$VERSION`, `$PYTHON_DEV_IMAGE`, `$RUSTFS_IMAGE`, `$POSTGRES_IMAGE`; `assert_preloaded_images` on all four.
+- `install_chart`: `helm dependency build charts/quickwit` then `helm upgrade --install quickwit charts/quickwit -n drycc-quickwit --create-namespace -f _tests/values.yaml --set imageRegistry=$DEV_REGISTRY --set imageTag=$VERSION --set imagePullPolicy=IfNotPresent`.
 - `wait_workloads_ready`: `rollout status` for deployments `drycc-quickwit-metastore|control-plane|janitor` and statefulsets `drycc-quickwit-indexer|searcher` (300s each), then a bounded `kubectl wait --for=condition=Ready pod -l component=<name>` per component.
 - `quickwit_pod_exec <component> <cmd...>` (deploy/sts by component name); `bucket_exists` (`kubectl exec ... /opt/drycc/rclone/bin/rclone lsd storage:quickwit`); `metastore_tables_exist` (`kubectl exec deploy/drycc-database -- psql -U "$POSTGRES_USER" -d quickwit -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public'"` > 0; the postgres pod env carries `POSTGRES_USER` — read via `printenv` in-pod, never printed); `readyz_ok <component>` (in-pod `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7280/health/readyz` = 200); `template_api_ok` (`curl http://127.0.0.1:7280/api/v1/templates/logs` in the indexer pod = 200).
 - `ensure_base_install` (release exists → reuse + `wait_workloads_ready`; else full path) and `upgrade_chart <values-file>` (keeps `imageTag` from `VERSION` or the live Deployment image; `--install` never passed) — produced here, consumed by Tasks 7–8.
@@ -215,7 +215,7 @@ Run: `bash -n _tests/*.sh && shellcheck _tests/*.sh` — expect clean (shellchec
 **Interfaces:**
 - `test-e2e: PROFILE=core _tests/quickwit-e2e.sh`; `test-e2e-extended: PROFILE=extended _tests/quickwit-e2e.sh`.
 - `.woodpecker/e2e-linux.yml`: `labels: type: e2e`; steps `e2e-smoke` (`PROFILE=core _tests/quickwit-e2e.sh`, events `pull_request`/`push`/`tag`/`cron`) and `e2e-extended` (`PROFILE=extended`, events `push`/`tag`/`cron`); `depends_on: test-linux`; `image: bash`, no publish credentials.
-- README: prerequisites, profiles, `E2E_REUSE`/`E2E_KEEP`/`E2E_ONLY`, env vars (`VERSION`, `CODENAME`, `RUSTFS_IMAGE`, `POSTGRES_IMAGE`), fixture contract (Services/Secrets), failure artifacts, the live-recorded auto-create-on-ingest note.
+- README: prerequisites, profiles, `E2E_REUSE`/`E2E_KEEP`/`E2E_ONLY`, env vars (`VERSION`, `CODENAME`, `DEV_REGISTRY`, `RUSTFS_IMAGE`, `POSTGRES_IMAGE`), fixture contract (Services/Secrets), failure artifacts, the live-recorded auto-create-on-ingest note.
 
 - [ ] **Step 1: Update the Makefile; `make test` still passes (shellcheck over `_tests/*.sh`)**
 - [ ] **Step 2: Write the pipeline; validate YAML and resolve every `depends_on` name against the existing files**
