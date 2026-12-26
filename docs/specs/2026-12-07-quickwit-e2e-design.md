@@ -96,7 +96,7 @@ proved exactly this class of defect; Quickwit has no equivalent.
   fixtures provide exactly those Services and Secrets — not the external
   overrides.
 - All five workloads and the hook Job run an init container from
-  `registry.drycc.cc/drycc/python-dev:latest` (`netcat`); that image must be
+  `registry.drycc.dev/drycc/python-dev:latest` (`netcat`); that image must be
   preloaded and the pull policy must be `IfNotPresent`, never `Always`.
 - `init-quickwit` retries the object-storage check only once (single 9s
   sleep), so the fixtures must be Ready before the chart installs; a crash
@@ -338,8 +338,8 @@ Full verification of both profiles on fresh disposable clusters:
   precedent pin), PostgreSQL
   `docker.io/library/postgres:18@sha256:64c8b0d3…` (manifest-list digest,
   amd64+arm64; PG18 = the Database component's major)
-- **Chart dependency:** `common` from `oci://registry.drycc.cc/drycc/charts`
-- **Built image:** `registry.drycc.cc/drycc/quickwit:e2e-9f9944e-<epoch>`,
+- **Chart dependency:** `common` from `oci://registry.drycc.dev/drycc/charts`
+- **Built image:** `registry.drycc.dev/drycc/quickwit:e2e-9f9944e-<epoch>`,
   loaded with the python-dev init image and both fixtures, asserted via
   `crictl images`
 

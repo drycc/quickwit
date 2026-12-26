@@ -1,7 +1,7 @@
 imageOrg: "drycc"
 imagePullPolicy: "Always"
 imageTag: "canary"
-imageRegistry: "registry.drycc.cc"
+imageRegistry: "registry.drycc.dev"
 
 ## Enable diagnostic mode in the deployment
 ##
@@ -34,7 +34,7 @@ storagePathStyle: "true"
 
 control_plane:
   nodeAffinityPreset:
-    key: "drycc.cc/node"
+    key: "drycc.dev/node"
     type: "soft"
     values:
     - "true"
@@ -52,7 +52,7 @@ control_plane:
 
 indexer:
   nodeAffinityPreset:
-    key: "drycc.cc/node"
+    key: "drycc.dev/node"
     type: "soft"
     values:
     - "true"
@@ -74,7 +74,7 @@ indexer:
 
 janitor:
   nodeAffinityPreset:
-    key: "drycc.cc/node"
+    key: "drycc.dev/node"
     type: "soft"
     values:
     - "true"
@@ -92,7 +92,7 @@ janitor:
 
 metastore:
   nodeAffinityPreset:
-    key: "drycc.cc/node"
+    key: "drycc.dev/node"
     type: "soft"
     values:
     - "true"
@@ -110,7 +110,7 @@ metastore:
 
 searcher:
   nodeAffinityPreset:
-    key: "drycc.cc/node"
+    key: "drycc.dev/node"
     type: "soft"
     values:
     - "true"

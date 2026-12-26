@@ -1,7 +1,7 @@
 # Quickwit
 
 ## Description
-[![Build Status](https://woodpecker.drycc.cc/api/badges/drycc/quickwit/status.svg)](https://woodpecker.drycc.cc/drycc/quickwit)
+[![Build Status](https://woodpecker.drycc.dev/api/badges/drycc/quickwit/status.svg)](https://woodpecker.drycc.dev/drycc/quickwit)
 
 Drycc (pronounced DAY-iss) is an open source PaaS that makes it easy to deploy and manage
 applications on your own servers. Drycc builds on [Kubernetes](http://kubernetes.io/) to provide

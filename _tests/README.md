@@ -85,7 +85,7 @@ It preloads four images via `kind load image-archive`: the built
 (the netcat init containers), and the two fixture images.
 
 `install_chart` runs `helm dependency build charts/quickwit` first (the
-chart depends on `common ~1.1.6` from `oci://registry.drycc.cc/drycc/charts`;
+chart depends on `common ~1.1.6` from `oci://registry.drycc.dev/drycc/charts`;
 the generated `Chart.lock` and `charts/*/charts/` are gitignored), then:
 
 ```bash
